@@ -1,0 +1,38 @@
+name = "github2s3"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "cargo install -q worker-build && worker-build --release"
+
+# One Durable Object per repository: persistent SSH connections, caches,
+# write coalescing and multipart staging (SQLite storage).
+[[durable_objects.bindings]]
+name = "REPO"
+class_name = "RepoObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RepoObject"]
+
+# Optional: a KV namespace caching blob sizes/MD5s across Durable Object
+# restarts (content-addressed, so it never goes stale).
+# [[kv_namespaces]]
+# binding = "BLOB_META"
+# id = "<your namespace id>"
+
+[vars]
+SSH_HOST = "github.com"
+SSH_PORT = "22"
+# DO_LOCATION_HINT = "enam"        # place repository objects near GitHub
+# HEAD_CACHE_MS = "0"              # >0 lets reads use a ref head up to this old
+# SSH_POOL_SIZE = "4"              # SSH connections per repository object
+# DEFAULT_BRANCH_REGIONS = "auto,us-east-1"
+# MAX_OBJECT_SIZE = "52428800"
+# COMMIT_NAME = "github2s3"
+# COMMIT_EMAIL = "github2s3@users.noreply.github.com"
+# S3_VHOST_DOMAIN = "s3.example.com"
+# CORS_ALLOW_ORIGIN = "*"
+
+# Secrets (set with `wrangler secret put SSH_KEYS`):
+#   SSH_KEYS = {"<github-account>": "<OpenSSH private key>"}

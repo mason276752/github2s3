@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+account_id = "0123456789abcdef0123456789abcdef"
+
+# GitHub account (S3 Access Key ID) -> private key that can push to its repos.
+ssh_key_files = {
+  "my-github-user" = "~/.ssh/github2s3_ed25519"
+}
+
+# settings = {
+#   SSH_HOST         = "github.com"
+#   SSH_PORT         = "22"
+#   DO_LOCATION_HINT = "enam"
+#   HEAD_CACHE_MS    = "0"
+#   MAX_OBJECT_SIZE  = "52428800"
+#   COMMIT_NAME      = "github2s3"
+#   COMMIT_EMAIL     = "github2s3@users.noreply.github.com"
+# }
+
+# Recommended: the edge blob cache only works on a custom domain.
+# custom_domain = {
+#   hostname = "s3.example.com"
+#   zone_id  = "<zone id of example.com>"
+# }
+
+# workers_subdomain = "my-account"   # only for the printed URL
+# cpu_ms            = 30000          # Workers Paid

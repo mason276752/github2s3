@@ -1,0 +1,51 @@
+[package]
+name = "github2s3"
+version = "0.1.0"
+edition = "2021"
+description = "S3-compatible API backed by git refs on GitHub, over SSH, running on Cloudflare Workers"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "std", "ed25519", "p256", "p384", "rsa"] }
+ssh-encoding = { version = "0.2", features = ["alloc"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha2"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-channel = { version = "0.3", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20 = "0.9"
+poly1305 = "0.8"
+aes-gcm = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+subtle = "2"
+signature = "2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+quick-xml = "0.37"
+base64 = "0.22"
+hex = "0.4"
+getrandom = "0.2"
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+mime_guess = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+percent-encoding = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = "0.9"
+wasm-bindgen = "0.2"
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "process"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "debuginfo"

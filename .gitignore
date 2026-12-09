@@ -1,0 +1,11 @@
+/target
+/build
+/node_modules
+.dev.vars
+.wrangler
+# Terraform
+deploy/terraform/.terraform/
+deploy/terraform/*.tfstate
+deploy/terraform/*.tfstate.*
+deploy/terraform/terraform.tfvars
+deploy/terraform/*.tfplan
