@@ -133,6 +133,8 @@ pub struct Config {
     pub api_blob_min: Option<usize>,
     /// Serve `GET /__bench` (CPU micro-benchmarks; debugging only).
     pub bench: bool,
+    /// Each account may only use the repositories in its `buckets` list.
+    pub restrict_buckets: bool,
 }
 
 fn valid_ident_part(s: &str) -> bool {
@@ -348,6 +350,7 @@ impl Config {
             api_base: url("GITHUB_API_BASE", "https://api.github.com"),
             api_blob_min,
             bench: get("BENCH_ENDPOINT").is_some_and(|v| v == "1" || v == "true"),
+            restrict_buckets: get("RESTRICT_BUCKETS").is_some_and(|v| v == "1" || v == "true"),
             accounts,
             public,
             ssh_port: num("SSH_PORT", 22)? as u16,
@@ -406,6 +409,16 @@ impl Config {
     /// Look up an account by access key id (GitHub names are case-insensitive).
     pub fn account(&self, access_key: &str) -> Option<&AccountSpec> {
         self.accounts.get(&access_key.to_ascii_lowercase())
+    }
+
+    /// Whether `account` may use the repository `bucket`: always, unless
+    /// `RESTRICT_BUCKETS` limits accounts to their `buckets` lists.
+    pub fn bucket_allowed(&self, account: &str, bucket: &str) -> bool {
+        if !self.restrict_buckets {
+            return true;
+        }
+        self.account(account)
+            .is_some_and(|a| a.buckets.iter().any(|b| b.eq_ignore_ascii_case(bucket)))
     }
 
     /// A bucket open to anonymous reads, by its public name.
@@ -477,6 +490,19 @@ mod tests {
         assert!(a.key_text.is_none() && a.token.as_deref() == Some("t"));
         assert_eq!(a.secret_candidates(), vec!["s".to_string()]);
         assert_eq!(c.account("BOB").unwrap().key_text.as_deref(), Some("KEY"));
+        assert!(c.bucket_allowed("bob", "anything"));
+        let c = cfg(&[
+            (
+                "SSH_KEYS",
+                r#"{"alice": {"key": "K", "buckets": ["Data"]}, "bob": "K"}"#,
+            ),
+            ("RESTRICT_BUCKETS", "1"),
+        ])
+        .unwrap();
+        assert!(c.bucket_allowed("ALICE", "data"));
+        assert!(!c.bucket_allowed("alice", "other"));
+        assert!(!c.bucket_allowed("bob", "data"));
+        assert!(!c.bucket_allowed("mallory", "data"));
         assert!(cfg(&[("SSH_KEYS", r#"{"x": {"token": "t"}}"#)]).is_err());
     }
 

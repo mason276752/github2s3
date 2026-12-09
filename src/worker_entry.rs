@@ -18,8 +18,8 @@ use crate::config::{Config, PublicBucket};
 use crate::err;
 use crate::platform::{HttpExchange, HttpHead, PartInfo, Platform, UploadInfo};
 use crate::s3::{
-    bucket_and_key, handle, parse_range, public_target, route_target, HttpRequest, HttpResponse,
-    H_BLOB, H_BODY, H_RAW, H_SIZE,
+    admit, bucket_and_key, handle, parse_range, public_target, route_target, HttpRequest,
+    HttpResponse, H_BLOB, H_BODY, H_RAW, H_SIZE,
 };
 use crate::service::RepoService;
 use futures_channel::{mpsc, oneshot};
@@ -462,7 +462,14 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     // Signed requests go to the repository of their access key; unsigned
     // reads of a public bucket to the repository it maps to.
     let target = match route_target(&cfg, &http) {
-        Some((owner, repo)) => Some((owner, repo, None)),
+        Some((owner, repo)) => {
+            // Verify before involving the repository's Durable Object, so
+            // unsigned or forged requests cannot create objects at will.
+            if let Err(resp) = admit(&cfg, &http, (Date::now().as_millis() / 1000) as i64) {
+                return to_response(resp);
+            }
+            Some((owner, repo, None))
+        }
         None => public_target(&cfg, &http)
             .map(|pb| (pb.owner.clone(), pb.repo.clone(), Some(pb.name.clone()))),
     };

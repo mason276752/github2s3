@@ -275,6 +275,40 @@ fn cors_headers(cfg: &Config, req: &HttpRequest, r: &mut HttpResponse) {
     }
 }
 
+pub(crate) fn bucket_denied() -> S3Error {
+    S3Error::new(
+        403,
+        "AccessDenied",
+        "This access key may not use this bucket (RESTRICT_BUCKETS)",
+    )
+}
+
+/// The final error response: request id, server and CORS headers.
+fn error_response(cfg: &Config, req: &HttpRequest, e: S3Error) -> HttpResponse {
+    let request_id = random_hex(8).to_uppercase();
+    let mut resp = e.into_response(&req.path, &request_id, req.method == "HEAD");
+    resp.headers.push(("x-amz-request-id".into(), request_id));
+    resp.headers.push(("server".into(), "github2s3".into()));
+    cors_headers(cfg, req, &mut resp);
+    resp
+}
+
+/// Admission check for a signed request, done by the front worker before
+/// a repository's Durable Object is involved: the signature must be valid
+/// (unknown keys, bad signatures and expired requests stop here), and the
+/// bucket allowed for the key. The body is checked later, where it is read.
+pub fn admit(cfg: &Config, req: &HttpRequest, now: i64) -> Result<(), HttpResponse> {
+    let query = parse_query(&req.query);
+    let checked = auth::verify(req, &query, now, |ak| {
+        cfg.account(ak).map(|a| a.secret_candidates())
+    })
+    .and_then(|a| match bucket_and_key(cfg, req)? {
+        (Some(b), _) if !cfg.bucket_allowed(&a.access_key, &b) => Err(bucket_denied()),
+        _ => Ok(()),
+    });
+    checked.map_err(|e| error_response(cfg, req, e))
+}
+
 /// Entry point: handle one S3 request. `svc` is the repository service
 /// (present inside the repository's Durable Object); requests that do not
 /// address a repository (ListBuckets, errors) work without it. `public` is
@@ -464,6 +498,9 @@ async fn route<P: Platform>(
             "InvalidBucketName",
             "bucket names must be GitHub repository names ([A-Za-z0-9._-])",
         ));
+    }
+    if !cfg.bucket_allowed(&account.name, &bucket) {
+        return Err(bucket_denied());
     }
     if let Some(s) = svc {
         if !s.owner.eq_ignore_ascii_case(&account.name) || !s.repo.eq_ignore_ascii_case(&bucket) {

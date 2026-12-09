@@ -59,6 +59,17 @@ check("version id is commit", o["VersionId"] == git(data_repo, "rev-parse", "mai
 check("single-line secret", len(client("alice", single(ALICE_PEM)).list_objects_v2(Bucket="data")["Contents"]) == 3)
 check("PEM without trailing newline", len(client("alice", ALICE_PEM.strip()).list_objects_v2(Bucket="data")["Contents"]) == 3)
 expect_error("wrong secret rejected", "SignatureDoesNotMatch", lambda: client("alice", "nope").list_objects_v2(Bucket="data"))
+# Bad signatures stop at the front worker: the repository's Durable Object
+# (which adds x-github2s3-stats to every response) never sees them.
+try:
+    client("alice", "nope").list_objects_v2(Bucket="brand-new-name")
+    check("forged request rejected at the edge", False, "accepted")
+except botocore.exceptions.ClientError as e:
+    check("forged request rejected at the edge", e.response["Error"]["Code"] == "SignatureDoesNotMatch"
+          and "x-github2s3-stats" not in e.response["ResponseMetadata"]["HTTPHeaders"], e.response["ResponseMetadata"]["HTTPHeaders"])
+expect_error("bucket not in the allowlist", "AccessDenied", lambda: alice.list_objects_v2(Bucket="other"))
+expect_error("allowlist applies to writes", "AccessDenied", lambda: alice.put_object(Bucket="other", Key="x.txt", Body=b"x"))
+check("listed buckets", [b["Name"] for b in alice.list_buckets()["Buckets"]] == ["data", "nope"])
 expect_error("unknown account rejected", "InvalidAccessKeyId", lambda: client("mallory", "x").list_objects_v2(Bucket="data"))
 expect_error("missing repo", "NoSuchBucket", lambda: alice.list_objects_v2(Bucket="nope"))
 expect_error("missing key", "NoSuchKey", lambda: alice.get_object(Bucket="data", Key="nope.txt"))
@@ -96,6 +107,8 @@ pages = list(alice.get_paginator("list_objects").paginate(Bucket="data", Prefix=
 check("v1 pagination", [o["Key"] for p in pages for o in p.get("Contents", [])] == [f"page/{i}.txt" for i in range(5)])
 
 # --- copy / delete ----------------------------------------------------------------
+expect_error("copy from a bucket not in the allowlist", "AccessDenied",
+             lambda: alice.copy_object(Bucket="data", Key="stolen.txt", CopySource={"Bucket": "other", "Key": "x.txt"}))
 alice.copy_object(Bucket="data", Key="copied.txt", CopySource={"Bucket": "data", "Key": "docs/readme.txt"})
 check("copy", alice.get_object(Bucket="data", Key="copied.txt")["Body"].read() == b"hello\n")
 alice.delete_object(Bucket="data", Key="copied.txt")

@@ -27,6 +27,7 @@ buckets = {
 #   COMMIT_EMAIL     = "github2s3@users.noreply.github.com"
 #   CORS_ALLOW_ORIGIN = "*"        # default; "off" disables CORS
 #   PUBLIC_BUCKETS   = "{\"photos\": \"my-github-user/my-repo\"}"   # anonymous reads
+#   RESTRICT_BUCKETS = "1"          # accounts may only use their `buckets`
 # }
 
 # Recommended: the edge blob cache only works on a custom domain.

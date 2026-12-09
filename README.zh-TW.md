@@ -30,6 +30,15 @@ S3 clients ──▶ 前端 Worker（每個邊緣節點）
                github.com
 ```
 
+## 存取控制
+
+* 有簽章的請求由**前端 Worker 先驗證簽章**（只是幾次 HMAC），不明帳號、錯誤簽章、過期的請求在邊緣就被拒絕，
+  不會建立 Durable Object，也不會解析私鑰；Durable Object 內會再驗一次，並檢查 body。
+* 預設情況下，帳號 key（或 token）在 GitHub 上能存取的 `<帳號>/<repo>` 都能當 bucket，`buckets` 只是 ListBuckets 的顯示清單。
+  設定 `RESTRICT_BUCKETS=1` 後，`buckets` 變成允許清單，其他 repo 回 `403 AccessDenied`。
+* 最根本的限制在 GitHub 端：用只綁一個 repo 的 deploy key，或只選需要 repo 的 fine-grained PAT。
+* 匿名請求只能讀 `PUBLIC_BUCKETS` 列出的 bucket（不受 `RESTRICT_BUCKETS` 影響）。
+
 ## 一個必須知道的設計重點
 
 AWS SigV4 **從不在網路上傳送 Secret Access Key**，client 只送出用它算出來的 HMAC 簽章。
@@ -148,7 +157,7 @@ terraform -chdir=deploy/terraform output endpoint
 * 兩者都不設定時，Terraform 不管理 `SSH_KEYS`（`keep_bindings = ["secret_text"]`），
   改用 `npx wrangler secret put SSH_KEYS --name github2s3` 設定，之後的 apply 會保留它。
 * `buckets = { "<GitHub 帳號>" = ["repo-a", "repo-b"] }`：ListBuckets 要回傳的 repo（git 無法列出 repo，
-  而 GUI 工具通常從 bucket 清單開始）。
+  而 GUI 工具通常從 bucket 清單開始）；`settings` 裡設 `RESTRICT_BUCKETS = "1"` 時也是允許清單。
 * `github_tokens = { "<GitHub 帳號>" = "github_pat_..." }`：與 `ssh_key_files` 一起使用，存成該帳號的 `token`。
 * 其他設定放在 `settings`（對應下方「設定」表格），例如 `HEAD_CACHE_MS`、`MAX_OBJECT_SIZE`。
 * 需要 cloudflare provider **≥ 5.30.0**：它在每次上傳前讀取 Worker 目前的 migration tag，
@@ -290,6 +299,7 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 | `RAW_HEAD_MAX` | `20` | 一個請求最多用幾個 raw HEAD 查大小，超過就從 git 讀 |
 | `PACK_COMPRESSION` | `none` | `none`：push 時 blob 不壓縮（省 CPU）；`auto`：壓縮，但已壓縮的格式除外 |
 | `PUBLIC_BUCKETS` | — | 匿名可讀的 bucket（見「公開 bucket」） |
+| `RESTRICT_BUCKETS` | — | `1` 時每個帳號只能使用 `SSH_KEYS` 裡自己的 `buckets`（讀、寫、CopyObject 的來源都算）；否則該帳號 key 能存取的 repo 都能當 bucket |
 | `GITHUB_API_BASE` | `https://api.github.com`（`SSH_HOST` 是 GitHub 時） | REST API 位址（需要帳號的 token）；`off` 關閉 |
 | `API_BLOB_MIN_BYTES` | `1048576` | 至少這麼大的 blob 用 REST API 上傳；`off` 關閉 |
 | `BENCH_ENDPOINT` | — | `1` 時提供 `GET /__bench`（見「量測 CPU」） |
@@ -323,7 +333,7 @@ cargo run --example probe -- github.com 22 ~/.ssh/id_ed25519 owner/repo.git   # 
 端對端測試會在暫存目錄建立私有 `sshd`（127.0.0.1:2222）、測試金鑰與 bare repos，以及模擬 github.com HTTPS 端的
 `fake_github.py`（127.0.0.1:8788；透過 `git http-backend` 提供 smart HTTP，並提供 raw 檔案、HEAD 與 Range；
 bob 的 repo 是私有的，dave 只有 token），用真正的 workerd runtime 執行前端 Worker 與 Durable Object，
-涵蓋功能（91 項，含傳輸方式、REST API 與公開 bucket）、併發與大物件，以及 `efficiency.py` 的效能指標，最後對每個 repo 跑 `git fsck --strict`。
+涵蓋功能（96 項，含傳輸方式、REST API 與公開 bucket）、併發與大物件，以及 `efficiency.py` 的效能指標，最後對每個 repo 跑 `git fsck --strict`。
 
 ## 程式結構
 

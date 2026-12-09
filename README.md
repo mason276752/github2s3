@@ -30,6 +30,16 @@ S3 clients ──▶ Front Worker (every edge location)
                github.com
 ```
 
+## Access control
+
+* The **front Worker verifies signatures first** (a few HMACs): unknown keys, bad signatures and expired requests are
+  rejected at the edge, without creating a Durable Object or parsing a private key. The Durable Object checks the
+  signature again, along with the body.
+* By default, every `<account>/<repo>` the account's key (or token) can reach on GitHub is a bucket, and `buckets` is only
+  what ListBuckets shows. With `RESTRICT_BUCKETS=1`, `buckets` becomes an allowlist and other repos answer `403 AccessDenied`.
+* The fundamental limit is on GitHub's side: a deploy key bound to one repo, or a fine-grained PAT with only the repos needed.
+* Anonymous requests can only read the buckets in `PUBLIC_BUCKETS` (independent of `RESTRICT_BUCKETS`).
+
 ## One design point you need to know
 
 AWS SigV4 **never sends the Secret Access Key over the network**; the client only sends an HMAC signature computed from it.
@@ -154,7 +164,8 @@ terraform -chdir=deploy/terraform output endpoint
 * If neither is set, Terraform does not manage `SSH_KEYS` (`keep_bindings = ["secret_text"]`); set it with
   `npx wrangler secret put SSH_KEYS --name github2s3` and later applies keep it.
 * `buckets = { "<GitHub account>" = ["repo-a", "repo-b"] }`: repositories returned by ListBuckets (git cannot list
-  repositories, and GUI clients usually start from the bucket list).
+  repositories, and GUI clients usually start from the bucket list); with `RESTRICT_BUCKETS = "1"` in `settings`, also
+  the only repositories the account may use.
 * `github_tokens = { "<GitHub account>" = "github_pat_..." }`: used with `ssh_key_files`, stored as that account's `token`.
 * Other settings go in `settings` (see the Configuration table below), e.g. `HEAD_CACHE_MS`, `MAX_OBJECT_SIZE`.
 * Requires the cloudflare provider **≥ 5.30.0**: it reads the Worker's current migration tag before each upload and does
@@ -301,6 +312,7 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 | `RAW_HEAD_MAX` | `20` | At most this many sizes per request are read with raw HEAD requests; more come from git |
 | `PACK_COMPRESSION` | `none` | `none`: blobs are not deflated on push (saves CPU); `auto`: deflate, except already-compressed formats |
 | `PUBLIC_BUCKETS` | — | Buckets readable anonymously (see Public buckets) |
+| `RESTRICT_BUCKETS` | — | When `1`, each account may only use the `buckets` listed for it in `SSH_KEYS` (reads, writes and CopyObject sources); otherwise every repo its key can reach is a bucket |
 | `GITHUB_API_BASE` | `https://api.github.com` (when `SSH_HOST` is GitHub) | REST API base (needs the account's token); `off` disables |
 | `API_BLOB_MIN_BYTES` | `1048576` | Blobs at least this large are uploaded with the REST API; `off` disables |
 | `BENCH_ENDPOINT` | — | When `1`, serves `GET /__bench` (see Measuring CPU) |
@@ -334,7 +346,7 @@ cargo run --example probe -- github.com 22 ~/.ssh/id_ed25519 owner/repo.git   # 
 The end-to-end test creates a private `sshd` (127.0.0.1:2222), test keys and bare repos in a temporary directory, plus
 `fake_github.py` (127.0.0.1:8788), a stand-in for github.com's HTTPS side: smart HTTP through `git http-backend`, and raw
 files with HEAD and Range (bob's repos are private, dave only has a token). It runs the front Worker and the Durable
-Object in the real workerd runtime, and covers functionality (91 checks, including transports, the REST API and public buckets),
+Object in the real workerd runtime, and covers functionality (96 checks, including transports, the REST API and public buckets),
 concurrency, large objects and the efficiency metrics of `efficiency.py`, finishing with `git fsck --strict` on every repo.
 
 ## Code layout

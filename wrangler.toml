@@ -40,6 +40,7 @@ SSH_PORT = "22"
 # API_BLOB_MIN_BYTES = "1048576"    # blobs this large go through the REST API (needs a token)
 # BENCH_ENDPOINT = "1"              # GET /__bench: CPU micro-benchmarks (debug only)
 # PUBLIC_BUCKETS = '{"photos": "alice/photos", "docs": {"repo": "alice/docs", "ref": "gh-pages", "list": true}}'
+# RESTRICT_BUCKETS = "1"            # accounts may only use the `buckets` listed in SSH_KEYS
 
 # Secrets (set with `wrangler secret put SSH_KEYS`):
 #   SSH_KEYS = {"<github-account>": "<OpenSSH private key>"}

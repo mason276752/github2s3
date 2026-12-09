@@ -60,7 +60,7 @@ FP=$(ssh-keygen -lf "$WORK/sshd/host_ed25519.pub" | awk '{print $2}')
 
 # --- bare repositories ----------------------------------------------------------
 mkrepo() { git init -q --bare -b main "$1"; git -C "$1" config uploadpack.allowFilter true; git -C "$1" config receive.fsckObjects true; }
-mkrepo "$WORK/repos/alice/data.git"; mkrepo "$WORK/repos/bob/store.git"; mkrepo "$WORK/repos/carol/store.git"; mkrepo "$WORK/repos/dave/store.git"
+mkrepo "$WORK/repos/alice/data.git"; mkrepo "$WORK/repos/bob/store.git"; mkrepo "$WORK/repos/carol/store.git"; mkrepo "$WORK/repos/dave/store.git"; mkrepo "$WORK/repos/alice/other.git"
 git clone -q "$WORK/repos/alice/data.git" "$WORK/seed" 2>/dev/null
 ( cd "$WORK/seed" && git config user.email e2e@example.com && git config user.name e2e \
   && mkdir docs && echo hello > docs/readme.txt && printf '#!/bin/sh\necho hi\n' > run.sh && chmod +x run.sh \
@@ -78,8 +78,12 @@ work, fp, port, gh = sys.argv[1:5]
 key = lambda n: open(f"{work}/keys/{n}").read()
 single = lambda t: "".join(l for l in t.strip().splitlines() if not l.startswith("-----"))
 env = {
-    "SSH_KEYS": json.dumps({"alice": key("test_ed25519"), "bob": key("test_rsa_pem"), "carol": single(key("test_ecdsa")),
-                            "dave": {"token": "tok-dave", "secret": "dave-secret"}}),
+    # RESTRICT_BUCKETS: each account may only use its "buckets" (alice/other exists but is not listed)
+    "SSH_KEYS": json.dumps({"alice": {"key": key("test_ed25519"), "buckets": ["data", "nope"]},
+                            "bob": {"key": key("test_rsa_pem"), "buckets": ["store"]},
+                            "carol": {"key": single(key("test_ecdsa")), "buckets": ["store"]},
+                            "dave": {"token": "tok-dave", "secret": "dave-secret", "buckets": ["store"]}}),
+    "RESTRICT_BUCKETS": "1",
     "SSH_HOST": "127.0.0.1", "SSH_PORT": port,
     "SSH_USER": getpass.getuser(), "SSH_HOST_FINGERPRINTS": fp,
     "REPO_PATH_TEMPLATE": f"{work}/repos/{{owner}}/{{repo}}.git", "MAX_OBJECT_SIZE": str(40 * 1024 * 1024), "DEBUG_HEADERS": "1",

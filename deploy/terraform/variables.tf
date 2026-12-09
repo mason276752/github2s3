@@ -35,7 +35,8 @@ variable "buckets" {
   description = <<-EOT
     GitHub account -> repositories to return from ListBuckets. SSH cannot
     enumerate repositories, and GUI clients usually start from this list.
-    Only used together with ssh_key_files.
+    With RESTRICT_BUCKETS = "1" in settings, also the only repositories the
+    account may use. Only used together with ssh_key_files.
   EOT
   type        = map(list(string))
   default     = {}

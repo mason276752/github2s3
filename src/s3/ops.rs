@@ -540,6 +540,9 @@ pub async fn copy_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
         .ok_or_else(|| S3Error::invalid("invalid x-amz-copy-source"))?;
     let label = format!("CopyObject {src_path} -> {key}");
     let same_repo = src_bucket.eq_ignore_ascii_case(&ctx.bucket);
+    if !same_repo && !ctx.cfg.bucket_allowed(&ctx.account, src_bucket) {
+        return Err(super::bucket_denied());
+    }
 
     let op = match (&version, same_repo) {
         // Resolved against the very tree the copy commits on.
