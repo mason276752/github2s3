@@ -43,9 +43,11 @@ variable "buckets" {
 
 variable "github_tokens" {
   description = <<-EOT
-    GitHub account -> GitHub token (fine-grained token or GitHub App installation
-    token). Git then runs over HTTPS (no SSH crypto in wasm) and files of private
-    repositories can be downloaded from raw.githubusercontent.com. Only used
+    GitHub account -> GitHub personal access token (fine-grained, with Contents
+    read/write on the repos; or classic with the repo scope). Git then runs over
+    HTTPS (no SSH crypto in wasm) and files of private repositories can be
+    downloaded from raw.githubusercontent.com. GitHub App installation tokens
+    expire after an hour and are not refreshed, so they cannot be used. Only used
     together with ssh_key_files; stored in the SSH_KEYS secret (and the state).
   EOT
   type        = map(string)

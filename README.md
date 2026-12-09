@@ -114,8 +114,12 @@ First prepare an SSH key **without a passphrase** that can write to the target r
 * One repo: Repo → Settings → Deploy keys → check **Allow write access** (a GitHub deploy key can only be attached to one repo)
 * Several repos: add it to the SSH keys of a (bot) account
 
-An account can also have a **GitHub token** (a fine-grained token with Contents read/write on the repos, or a GitHub App
-installation token): git then runs over HTTPS, and files of private repos can be downloaded from `raw.githubusercontent.com`.
+An account can also have a **GitHub personal access token**: git then runs over HTTPS, and files of private repos can be
+downloaded from `raw.githubusercontent.com`. A **fine-grained PAT** is recommended: select only the repos it needs and
+grant **Contents: Read and write** (this covers git over HTTPS, raw downloads and the REST blob and tree calls). A classic
+PAT works too (scope `repo`, or `public_repo` for public repos only) but reaches every repo of the account. GitHub App
+installation tokens expire after an hour and are not refreshed here, so they cannot be used. When a PAT expires, replace
+it and redeploy (until then HTTPS and REST API calls fail and fall back to SSH).
 A token-only account needs no SSH key; its Secret Access Key is then the configured `secret`.
 
 > **Workers Paid** is recommended: SHA-1 (and, over SSH, encryption) still run in wasm, and MB-sized writes or multipart

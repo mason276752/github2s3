@@ -110,9 +110,12 @@ push 用的 pack、deflate、inflate、REST tree JSON 解析……）每 MB 花�
 * 單一 repo：Repo → Settings → Deploy keys → 勾選 **Allow write access**（GitHub 的 deploy key 只能綁一個 repo）
 * 多個 repo：加到某個（機器人）帳號的 SSH keys
 
-另外可以為帳號設定 **GitHub token**（fine-grained token 給該 repo 的 Contents 讀寫權限，或 GitHub App 的 installation token），
-讓 git 走 HTTPS、並能從 `raw.githubusercontent.com` 下載私有 repo 的檔案。只有 token 的帳號不需要 SSH key，
-這時 Secret Access Key 是另外設定的 `secret`。
+另外可以為帳號設定 **GitHub personal access token**，讓 git 走 HTTPS、並能從 `raw.githubusercontent.com`
+下載私有 repo 的檔案。建議用 **fine-grained PAT**：只選需要的 repo，Repository permissions 給 **Contents: Read and write**
+（涵蓋 git over HTTPS、raw 下載，以及 REST 的 blob 與 tree）。classic PAT 也可以（scope `repo`，只有公開 repo 時 `public_repo`），
+但它能存取帳號下所有 repo。GitHub App 的 installation token 一小時就過期，而這裡不會自動更新，所以不能用。
+PAT 到期後要換新並重新部署（期間 HTTPS 與 REST API 會失敗並退回 SSH）。
+只有 token 的帳號不需要 SSH key，這時 Secret Access Key 是另外設定的 `secret`。
 
 > 建議使用 **Workers Paid**：SHA-1 與（SSH 時的）加密仍在 wasm 裡執行，MB 級的寫入與 multipart 完成會超過 Free 方案的 10 ms CPU。
 > 使用 token（HTTPS）、讀取走 raw、blob 不壓縮之後，小檔案與快取命中的請求在 Free 方案也比較撐得住。
