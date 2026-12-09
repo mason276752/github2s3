@@ -6,6 +6,7 @@ locals {
     ? jsonencode({ for account, path in var.ssh_key_files : account => {
       key     = file(pathexpand(path))
       buckets = lookup(var.buckets, account, [])
+      token   = lookup(var.github_tokens, account, null)
     } })
     : null
   )
@@ -18,7 +19,7 @@ locals {
     local.ssh_keys_json == null ? [] : [
       merge(local.binding, { type = "secret_text", name = "SSH_KEYS", text = local.ssh_keys_json })
     ],
-    # One Durable Object per repository: SSH pool, caches, write coalescing.
+    # One Durable Object per repository: git connections, caches, write coalescing.
     [merge(local.binding, { type = "durable_object_namespace", name = "REPO", class_name = "RepoObject" })],
     var.enable_kv_cache ? [
       merge(local.binding, { type = "kv_namespace", name = "BLOB_META", namespace_id = cloudflare_workers_kv_namespace.blob_meta[0].id })

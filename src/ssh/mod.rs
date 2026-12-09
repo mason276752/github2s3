@@ -37,6 +37,7 @@ const MSG_USERAUTH_FAILURE: u8 = 51;
 const MSG_USERAUTH_SUCCESS: u8 = 52;
 const MSG_USERAUTH_BANNER: u8 = 53;
 const MSG_GLOBAL_REQUEST: u8 = 80;
+const MSG_REQUEST_SUCCESS: u8 = 81;
 const MSG_REQUEST_FAILURE: u8 = 82;
 const MSG_CHANNEL_OPEN: u8 = 90;
 const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
@@ -107,6 +108,8 @@ pub struct Session<S> {
     session_id: Vec<u8>,
     next_channel: u32,
     channels: HashMap<u32, ChanState>,
+    /// Reply to our last global request (keepalive).
+    global_reply: Option<bool>,
     pub host_fingerprint: String,
     /// Negotiated (host key algorithm, cipher).
     pub negotiated: (String, String),
@@ -366,6 +369,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             session_id,
             next_channel: 0,
             channels: HashMap::new(),
+            global_reply: None,
             host_fingerprint: fingerprint,
             negotiated: (hostkey_alg.to_string(), enc_cs.to_string()),
         };
@@ -464,6 +468,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let p = self.recv().await?;
         let mut r = Reader::new(&p[1..]);
         let msg = p[0];
+        if msg == MSG_REQUEST_SUCCESS || msg == MSG_REQUEST_FAILURE {
+            self.global_reply = Some(msg == MSG_REQUEST_SUCCESS);
+            return Ok(());
+        }
         if !(MSG_CHANNEL_OPEN_CONFIRMATION..=MSG_CHANNEL_FAILURE).contains(&msg) {
             return Ok(());
         }
@@ -772,6 +780,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             self.pump().await?;
         }
         self.channels.remove(&id);
+        Ok(())
+    }
+
+    /// Round-trip a `keepalive@openssh.com` request: proves the connection
+    /// is alive and keeps idle timers on both sides from closing it. Either
+    /// reply (servers usually refuse the unknown request) counts.
+    pub async fn keepalive(&mut self) -> Result<()> {
+        self.global_reply = None;
+        let mut w = Writer::msg(MSG_GLOBAL_REQUEST);
+        w.str("keepalive@openssh.com").bool(true);
+        self.t.send(&w.buf).await?;
+        while self.global_reply.is_none() {
+            self.pump().await?;
+        }
         Ok(())
     }
 

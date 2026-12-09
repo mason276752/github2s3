@@ -2,26 +2,36 @@
 //!
 //! * The front worker (`fetch`) reads the (unverified) access key and bucket,
 //!   and forwards the request to that repository's Durable Object, placed near
-//!   GitHub. For GetObject it serves the body from the edge cache when the
-//!   Durable Object answers with metadata only: blobs are content-addressed,
-//!   so cached copies never go stale.
+//!   GitHub. Unsigned GET/HEAD requests for a bucket listed in
+//!   `PUBLIC_BUCKETS` are forwarded too, as anonymous reads.
+//! * For GetObject the Durable Object answers with metadata only, and the
+//!   front worker streams the body from, in order: the edge cache, the raw
+//!   file host (`raw.githubusercontent.com`, addressed by commit), or the
+//!   Durable Object. Blobs are content-addressed, so cached copies never go
+//!   stale, and bodies from the cache or the raw host never pass through wasm.
 //! * The Durable Object (`RepoObject`) verifies the signature and runs the S3
-//!   operation on its long-lived `RepoService` (persistent SSH connections,
-//!   caches, write coalescing). Multipart parts are staged in its SQLite storage.
+//!   operation on its long-lived `RepoService` (git over HTTPS or persistent
+//!   SSH connections, caches, write coalescing). Multipart parts are staged
+//!   in its SQLite storage.
 
-use crate::config::Config;
+use crate::config::{Config, PublicBucket};
 use crate::err;
-use crate::platform::{PartInfo, Platform, UploadInfo};
+use crate::platform::{HttpExchange, HttpHead, PartInfo, Platform, UploadInfo};
 use crate::s3::{
-    bucket_and_key, handle, route_target, HttpRequest, HttpResponse, H_BLOB, H_BODY, H_RANGE,
+    bucket_and_key, handle, parse_range, public_target, route_target, HttpRequest, HttpResponse,
+    H_BLOB, H_BODY, H_RAW, H_SIZE,
 };
 use crate::service::RepoService;
-use std::cell::RefCell;
+use futures_channel::{mpsc, oneshot};
+use futures_util::{SinkExt, StreamExt};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 use wasm_bindgen::JsValue;
 use worker::{
-    durable_object, event, kv::KvStore, Cache, Context, Date, DurableObject, Env, Headers, Method,
-    Request, RequestInit, Response, Socket, SqlStorage, SqlStorageValue, State, Stub,
+    durable_object, event, kv::KvStore, ByteStream, Cache, Context, Date, Delay, DurableObject,
+    Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBuilder, Socket,
+    SqlStorage, SqlStorageValue, State, Stub,
 };
 
 const H_OWNER: &str = "x-github2s3-owner";
@@ -29,13 +39,78 @@ const H_REPO: &str = "x-github2s3-repo";
 const H_HOST: &str = "x-github2s3-host";
 const H_EDGE: &str = "x-github2s3-edge";
 const H_INTERNAL: &str = "x-github2s3-internal";
+/// Name of the public bucket an anonymous request reads.
+const H_PUBLIC: &str = "x-github2s3-public";
+/// Status the raw file host answered before the body was asked from the repository.
+const H_RAW_FAILED: &str = "x-github2s3-raw-failed";
+/// Where a GetObject body came from (debug headers only).
+const H_SOURCE: &str = "x-github2s3-source";
 const INTERNAL_PREFIX: &str = "x-github2s3-";
 /// Part data is stored in rows of at most this size (SQLite row limit is 2 MB).
 const CHUNK: usize = 1024 * 1024;
+/// Keepalive pings stop when the repository has seen no request for this long.
+const KEEPALIVE_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 pub struct WorkerPlatform {
     kv: Option<KvStore>,
     sql: Option<SqlStorage>,
+}
+
+/// An outgoing `fetch`, started at once so its request body can be streamed
+/// through a channel while the runtime sends it.
+pub struct WorkerHttp {
+    tx: Option<mpsc::Sender<std::result::Result<JsValue, JsValue>>>,
+    rx: Option<oneshot::Receiver<worker::Result<Response>>>,
+    body: Option<ByteStream>,
+}
+
+impl HttpExchange for WorkerHttp {
+    async fn send(&mut self, data: &[u8]) -> crate::Result<()> {
+        let tx = self
+            .tx
+            .as_mut()
+            .ok_or_else(|| err!(Internal, "HTTP request has no body"))?;
+        let chunk = worker::js_sys::Uint8Array::from(data);
+        if tx.send(Ok(chunk.into())).await.is_err() {
+            // The request has already ended (e.g. an early error response):
+            // `response` reports what happened.
+            self.tx = None;
+        }
+        Ok(())
+    }
+
+    async fn response(&mut self) -> crate::Result<HttpHead> {
+        self.tx = None; // ends the request body
+        let rx = self
+            .rx
+            .take()
+            .ok_or_else(|| err!(Internal, "HTTP response already read"))?;
+        let mut resp = rx
+            .await
+            .map_err(|_| err!(Io, "HTTP request was dropped"))?
+            .map_err(|e| err!(Io, "HTTP request failed: {e}"))?;
+        let head = HttpHead {
+            status: resp.status_code(),
+            headers: resp
+                .headers()
+                .entries()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                .collect(),
+        };
+        self.body = resp.stream().ok();
+        Ok(head)
+    }
+
+    async fn chunk(&mut self) -> crate::Result<Option<Vec<u8>>> {
+        let Some(b) = self.body.as_mut() else {
+            return Ok(None);
+        };
+        match b.next().await {
+            None => Ok(None),
+            Some(Ok(c)) => Ok(Some(c)),
+            Some(Err(e)) => Err(err!(Io, "reading HTTP response: {e}")),
+        }
+    }
 }
 
 fn cache_url(key: &str) -> String {
@@ -80,6 +155,7 @@ impl WorkerPlatform {
 
 impl Platform for WorkerPlatform {
     type Stream = Socket;
+    type Http = WorkerHttp;
 
     async fn connect(&self, host: &str, port: u16) -> crate::Result<Socket> {
         let s = Socket::builder()
@@ -89,6 +165,41 @@ impl Platform for WorkerPlatform {
             .await
             .map_err(|e| err!(Io, "connect {host}:{port}: {e}"))?;
         Ok(s)
+    }
+
+    async fn http(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: bool,
+    ) -> crate::Result<WorkerHttp> {
+        let bad = |e: worker::Error| err!(Internal, "HTTP request to {url}: {e}");
+        let h = Headers::new();
+        for (k, v) in headers {
+            h.set(k, v).map_err(bad)?;
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::from(method.to_string()))
+            .with_headers(h);
+        let tx = if body {
+            let (tx, rx) = mpsc::channel::<std::result::Result<JsValue, JsValue>>(4);
+            let stream = wasm_streams::ReadableStream::from_stream(rx).into_raw();
+            init.with_body(Some(stream.into()));
+            Some(tx)
+        } else {
+            None
+        };
+        let req = Request::new_with_init(url, &init).map_err(bad)?;
+        let (done, rx) = oneshot::channel();
+        worker::wasm_bindgen_futures::spawn_local(async move {
+            let _ = done.send(Fetch::Request(req).send().await);
+        });
+        Ok(WorkerHttp {
+            tx,
+            rx: Some(rx),
+            body: None,
+        })
     }
 
     fn now_ms(&self) -> u64 {
@@ -187,7 +298,7 @@ impl Platform for WorkerPlatform {
                 id.into(),
                 p,
                 SqlStorageValue::Integer(part.size as i64),
-                part.md5.as_str().into(),
+                part.etag.as_str().into(),
                 SqlStorageValue::Integer(part.time),
             ],
         )?;
@@ -204,7 +315,7 @@ impl Platform for WorkerPlatform {
             .map(|r| PartInfo {
                 part: sql_int(&r[0]) as u32,
                 size: sql_int(&r[1]) as u64,
-                md5: sql_str(&r[2]),
+                etag: sql_str(&r[2]),
                 time: sql_int(&r[3]),
             })
             .collect())
@@ -296,6 +407,12 @@ fn public_headers(h: &Headers) -> worker::Result<Headers> {
     Ok(out)
 }
 
+/// The same response without internal headers.
+fn strip_internal(resp: Response) -> worker::Result<Response> {
+    let h = public_headers(resp.headers())?;
+    Ok(resp.with_headers(h))
+}
+
 // ------------------------------------------------------------------ front worker
 
 #[event(fetch)]
@@ -331,6 +448,9 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
             "Your proposed upload exceeds the maximum allowed object size.",
         );
     }
+    if cfg.bench && method == "GET" && path == "/__bench" {
+        return bench(&query).await;
+    }
     let http = HttpRequest {
         method: method.clone(),
         path,
@@ -339,7 +459,14 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
         headers: headers.clone(),
     };
 
-    let Some((owner, repo)) = route_target(&cfg, &http) else {
+    // Signed requests go to the repository of their access key; unsigned
+    // reads of a public bucket to the repository it maps to.
+    let target = match route_target(&cfg, &http) {
+        Some((owner, repo)) => Some((owner, repo, None)),
+        None => public_target(&cfg, &http)
+            .map(|pb| (pb.owner.clone(), pb.repo.clone(), Some(pb.name.clone()))),
+    };
+    let Some((owner, repo, public)) = target else {
         // Not addressed to a repository (ListBuckets) or unsigned: answer here.
         let body = if method == "GET" || method == "HEAD" {
             Vec::new()
@@ -350,7 +477,7 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
             kv: None,
             sql: None,
         };
-        return to_response(handle(&p, &cfg, None, &http, body, false).await);
+        return to_response(handle(&p, &cfg, None, &http, body, false, None).await);
     };
 
     let is_get_object = method == "GET"
@@ -366,6 +493,9 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     fwd_headers.set(H_OWNER, &owner)?;
     fwd_headers.set(H_REPO, &repo)?;
     fwd_headers.set(H_HOST, &host)?;
+    if let Some(name) = &public {
+        fwd_headers.set(H_PUBLIC, name)?;
+    }
     if is_get_object {
         fwd_headers.set(H_EDGE, "1")?;
     }
@@ -378,103 +508,353 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     let stub = env
         .durable_object("REPO")?
         .get_by_name_with_location_hint(&format!("{owner}/{repo}"), &cfg.location_hint)?;
-    let mut resp = stub.fetch_with_request(fwd).await?;
+    let resp = stub.fetch_with_request(fwd).await?;
     if !is_get_object {
-        return Ok(resp);
+        return strip_internal(resp);
     }
 
-    // GetObject: fill or cache the body at the edge.
-    let status = resp.status_code();
-    let blob = resp.headers().get(H_BLOB)?;
+    // GetObject: the Durable Object answered with metadata; fetch the body here.
     let edge_body = resp.headers().get(H_BODY)?.as_deref() == Some("edge");
-    let range = resp.headers().get(H_RANGE)?;
+    let oid = resp
+        .headers()
+        .get(H_BLOB)?
+        .filter(|b| b.len() == 40 && b.bytes().all(|c| c.is_ascii_hexdigit()));
+    let (true, 200, Some(oid)) = (edge_body, resp.status_code(), oid) else {
+        return strip_internal(resp);
+    };
+    let blob = EdgeBlob {
+        oid,
+        size: resp
+            .headers()
+            .get(H_SIZE)?
+            .and_then(|s| s.parse::<u64>().ok()),
+        raw_url: resp.headers().get(H_RAW)?,
+        raw_token: cfg.account(&owner).and_then(|a| a.token.clone()),
+        range: headers
+            .iter()
+            .find(|(k, _)| k == "range")
+            .map(|(_, v)| v.clone()),
+    };
     let out_headers = public_headers(resp.headers())?;
-    let Some(oid) = blob.filter(|b| b.len() == 40 && b.bytes().all(|c| c.is_ascii_hexdigit()))
-    else {
-        return Ok(resp);
-    };
-    let body = if edge_body {
-        let data = edge_blob(&ctx, &stub, &owner, &repo, &oid, cfg.max_object_size).await?;
-        match range
-            .as_deref()
-            .and_then(|r| r.split_once('-'))
-            .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
-        {
-            Some((a, b)) if b < data.len() && a <= b => data[a..=b].to_vec(),
-            _ => data,
+    out_headers.delete("content-length")?;
+    out_headers.delete("content-range")?;
+    serve_blob(&ctx, &cfg, &stub, &owner, &repo, &blob, out_headers).await
+}
+
+/// Current time in ms. The Workers clock only moves on I/O, so a timer is
+/// awaited first: the reading then includes the CPU time spent since the
+/// previous one.
+async fn tick() -> u64 {
+    Delay::from(Duration::from_millis(0)).await;
+    Date::now().as_millis()
+}
+
+/// `GET /__bench?mb=1&reps=3&op=<name>&budget_ms=10`: time the per-byte
+/// operations in this runtime (see `bench::OPS`). With `op`, the request does
+/// a single operation, so the CPU time Workers Observability reports for it
+/// is exact.
+async fn bench(query: &str) -> worker::Result<Response> {
+    use crate::bench::{estimates, round, Inputs, OPS};
+    let q = crate::util::parse_query(query);
+    let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let num = |k: &str, d: f64| get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+    let mb = num("mb", 1.0).clamp(1.0 / 16.0, 32.0);
+    let reps = num("reps", 3.0).clamp(1.0, 10.0) as usize;
+    let budget = num("budget_ms", 10.0).max(0.1);
+    let ops: Vec<(&str, &str)> = OPS
+        .iter()
+        .filter(|(n, _)| get("op").is_none_or(|o| o == *n))
+        .copied()
+        .collect();
+    if ops.is_empty() {
+        return plain_error(400, "InvalidArgument", "unknown op");
+    }
+    let inputs = Inputs::new((mb * 1048576.0) as usize);
+    let mut overhead = u64::MAX;
+    for _ in 0..reps {
+        let t0 = tick().await;
+        overhead = overhead.min(tick().await.saturating_sub(t0));
+    }
+    let mut results = serde_json::Map::new();
+    let mut per_mb = std::collections::HashMap::new();
+    for (op, what) in ops {
+        let mut best = u64::MAX;
+        for _ in 0..reps {
+            let t0 = tick().await;
+            inputs.run(op);
+            best = best.min(tick().await.saturating_sub(t0));
         }
-    } else {
-        let data = resp.bytes().await?;
-        if status == 200 && data.len() <= cfg.max_object_size {
-            cache_blob(&ctx, &oid, data.clone());
-        }
-        data
-    };
-    let r = if body.is_empty() {
-        Response::empty()?
-    } else {
-        Response::from_bytes(body)?
-    };
-    Ok(r.with_status(status).with_headers(out_headers))
+        let ms = best.saturating_sub(overhead) as f64;
+        per_mb.insert(op, ms / mb);
+        results.insert(
+            op.into(),
+            serde_json::json!({
+                "what": what,
+                "ms": ms,
+                "ms_per_mb": round(ms / mb),
+                "mb_per_s": if ms > 0.0 { Some(round(mb * 1000.0 / ms)) } else { None },
+            }),
+        );
+    }
+    let body = serde_json::json!({
+        "mb": mb,
+        "reps": reps,
+        "timer_overhead_ms": overhead,
+        "budget_ms": budget,
+        "results": results,
+        "estimates": estimates(&|o| per_mb.get(o).copied(), budget),
+        "note": "Best of `reps` runs, timer overhead subtracted, 1 ms resolution. \
+                 Use a larger `mb` for precision, or `op=<name>` and read the request's \
+                 CPU time in Workers Observability. On the Free plan a request over \
+                 10 ms of CPU is cut off.",
+    });
+    Response::from_json(&body)
+}
+
+/// What the front worker needs to serve a GetObject body.
+struct EdgeBlob {
+    oid: String,
+    size: Option<u64>,
+    raw_url: Option<String>,
+    raw_token: Option<String>,
+    /// The client's Range header.
+    range: Option<String>,
+}
+
+/// A body ready to be served: the whole blob, or the requested range.
+struct Body {
+    resp: Response,
+    /// `Content-Range` when the source already applied the range.
+    partial: Option<String>,
+    /// Length of `resp`'s body, when known.
+    len: Option<u64>,
 }
 
 fn blob_url(oid: &str) -> String {
     format!("https://github2s3.internal/blob/{oid}")
 }
 
-fn cache_blob(ctx: &Context, oid: &str, data: Vec<u8>) {
-    let url = blob_url(oid);
-    ctx.wait_until(async move {
-        if let Ok(mut r) = Response::from_bytes(data) {
-            let _ = r
-                .headers_mut()
-                .set("cache-control", "public, max-age=31536000, immutable");
-            let _ = Cache::default().put(url, r).await;
-        }
-    });
+fn get_with(url: &str, headers: &[(&str, &str)]) -> worker::Result<Request> {
+    let h = Headers::new();
+    for (k, v) in headers {
+        h.set(k, v)?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get).with_headers(h);
+    Request::new_with_init(url, &init)
 }
 
-/// A blob's bytes: from the edge cache, else from the repository's Durable Object.
-async fn edge_blob(
+fn invalid_range() -> worker::Result<Response> {
+    plain_error(
+        416,
+        "InvalidRange",
+        "The requested range is not satisfiable",
+    )
+}
+
+/// Content-Length of a response whose body the runtime did not decode.
+fn plain_length(r: &Response) -> Option<u64> {
+    let encoded = r
+        .headers()
+        .get("content-encoding")
+        .ok()
+        .flatten()
+        .is_some_and(|e| !e.eq_ignore_ascii_case("identity"));
+    if encoded {
+        return None;
+    }
+    r.headers()
+        .get("content-length")
+        .ok()
+        .flatten()?
+        .parse()
+        .ok()
+}
+
+/// Keep a whole blob in the edge cache (its body is teed, not read here).
+fn cache_copy(ctx: &Context, oid: &str, resp: &mut Response) -> worker::Result<()> {
+    let (_, body) = resp.cloned()?.into_parts();
+    let h = Headers::new();
+    h.set("cache-control", "public, max-age=31536000, immutable")?;
+    let copy = ResponseBuilder::new().with_headers(h).body(body);
+    let url = blob_url(oid);
+    ctx.wait_until(async move {
+        let _ = Cache::default().put(url, copy).await;
+    });
+    Ok(())
+}
+
+/// Serve a GetObject body from the edge cache, the raw file host or the
+/// repository's Durable Object, applying the client's Range.
+async fn serve_blob(
     ctx: &Context,
+    cfg: &Config,
     stub: &Stub,
     owner: &str,
     repo: &str,
-    oid: &str,
-    max: usize,
-) -> worker::Result<Vec<u8>> {
-    if let Some(mut r) = Cache::default().get(blob_url(oid), false).await? {
-        return r.bytes().await;
+    b: &EdgeBlob,
+    headers: Headers,
+) -> worker::Result<Response> {
+    let range = b.range.as_deref();
+
+    // 1. Edge cache (a ranged match lets the cache cut the range itself).
+    let cached = match range {
+        Some(r) => {
+            Cache::default()
+                .get(&get_with(&blob_url(&b.oid), &[("range", r)])?, false)
+                .await?
+        }
+        None => Cache::default().get(blob_url(&b.oid), false).await?,
+    };
+    if let Some(resp) = cached {
+        match resp.status_code() {
+            416 => return invalid_range(),
+            206 | 200 => {
+                let partial = resp.headers().get("content-range")?;
+                let len = plain_length(&resp);
+                let body = Body { resp, partial, len };
+                return finish(ctx, cfg, b, body, headers, "cache", false).await;
+            }
+            _ => {}
+        }
     }
+
+    // 2. The raw file host, by commit: no git, no wasm on the body path.
+    let mut raw_failed = None;
+    if let Some(url) = &b.raw_url {
+        let mut h = vec![
+            ("user-agent", crate::git::http::USER_AGENT),
+            ("accept-encoding", "identity"),
+        ];
+        let auth = b.raw_token.as_ref().map(|t| format!("token {t}"));
+        if let Some(a) = &auth {
+            h.push(("authorization", a));
+        }
+        if let Some(r) = range {
+            h.push(("range", r));
+        }
+        match Fetch::Request(get_with(url, &h)?).send().await {
+            Ok(resp) => {
+                let status = resp.status_code();
+                let partial = resp.headers().get("content-range")?;
+                let len = plain_length(&resp);
+                let total = partial
+                    .as_deref()
+                    .and_then(|c| c.rsplit('/').next())
+                    .and_then(|t| t.parse::<u64>().ok());
+                let consistent = match (status, b.size) {
+                    (200, Some(size)) => len.is_none_or(|l| l == size),
+                    (206, Some(size)) => total == Some(size),
+                    (206, None) => partial.is_some(),
+                    _ => true,
+                };
+                match status {
+                    416 => return invalid_range(),
+                    200 | 206 if consistent => {
+                        let body = Body { resp, partial, len };
+                        return finish(ctx, cfg, b, body, headers, "raw", true).await;
+                    }
+                    s => raw_failed = Some(s),
+                }
+            }
+            Err(_) => raw_failed = Some(0),
+        }
+    }
+
+    // 3. The repository's Durable Object (reads the blob with git).
     let h = Headers::new();
     h.set(H_INTERNAL, "blob")?;
     h.set(H_OWNER, owner)?;
     h.set(H_REPO, repo)?;
+    if let Some(s) = raw_failed {
+        h.set(H_RAW_FAILED, &s.to_string())?;
+    }
     let mut init = RequestInit::new();
     init.with_method(Method::Get).with_headers(h);
-    let req = Request::new_with_init(&format!("https://repo.internal/__blob/{oid}"), &init)?;
-    let mut r = stub.fetch_with_request(req).await?;
-    if r.status_code() != 200 {
-        return Err(worker::Error::RustError(format!(
-            "blob fetch failed: {}",
-            r.text().await.unwrap_or_default()
-        )));
+    let req = Request::new_with_init(&format!("https://repo.internal/__blob/{}", b.oid), &init)?;
+    let resp = stub.fetch_with_request(req).await?;
+    if resp.status_code() != 200 {
+        return strip_internal(resp);
     }
-    let data = r.bytes().await?;
-    if data.len() <= max {
-        cache_blob(ctx, oid, data.clone());
+    let len = plain_length(&resp);
+    let body = Body {
+        resp,
+        partial: None,
+        len,
+    };
+    finish(ctx, cfg, b, body, headers, "repo", true).await
+}
+
+/// Shape the final response: status, length, Range; `cache` keeps a copy of
+/// a whole blob in the edge cache.
+async fn finish(
+    ctx: &Context,
+    cfg: &Config,
+    b: &EdgeBlob,
+    mut body: Body,
+    headers: Headers,
+    source: &str,
+    cache: bool,
+) -> worker::Result<Response> {
+    if cfg.debug_headers {
+        headers.set(H_SOURCE, source)?;
     }
-    Ok(data)
+    if let Some(cr) = body.partial.take() {
+        // The source applied the range already.
+        headers.set("content-range", &cr)?;
+        if let Some(l) = body.len {
+            headers.set("content-length", &l.to_string())?;
+        }
+        let (_, rb) = body.resp.into_parts();
+        return Ok(ResponseBuilder::new()
+            .with_status(206)
+            .with_headers(headers)
+            .body(rb));
+    }
+    if let Some(r) = b.range.as_deref() {
+        // A range of a whole body: cut it here (this reads the body).
+        let data = body.resp.bytes().await?;
+        if cache && data.len() <= cfg.max_object_size {
+            let mut copy = Response::from_bytes(data.clone())?;
+            cache_copy(ctx, &b.oid, &mut copy)?;
+        }
+        let size = data.len() as u64;
+        return match parse_range(r, size) {
+            Some(Err(())) => invalid_range(),
+            Some(Ok((start, end))) => {
+                headers.set("content-range", &format!("bytes {start}-{end}/{size}"))?;
+                headers.set("content-length", &(end - start + 1).to_string())?;
+                Ok(
+                    Response::from_bytes(data[start as usize..=end as usize].to_vec())?
+                        .with_status(206)
+                        .with_headers(headers),
+                )
+            }
+            None => {
+                headers.set("content-length", &size.to_string())?;
+                Ok(Response::from_bytes(data)?.with_headers(headers))
+            }
+        };
+    }
+    if cache {
+        cache_copy(ctx, &b.oid, &mut body.resp)?;
+    }
+    if let Some(l) = body.len.or(b.size) {
+        headers.set("content-length", &l.to_string())?;
+    }
+    let (_, rb) = body.resp.into_parts();
+    Ok(ResponseBuilder::new().with_headers(headers).body(rb))
 }
 
 // ------------------------------------------------------------------ durable object
 
-#[durable_object(fetch)]
+#[durable_object(alarm)]
 pub struct RepoObject {
     state: State,
     env: Env,
     cfg: RefCell<Option<Rc<Config>>>,
     svc: RefCell<Option<Rc<RepoService<WorkerPlatform>>>>,
+    alarm_set: Cell<bool>,
 }
 
 const SCHEMA: &str = "
@@ -494,28 +874,51 @@ impl RepoObject {
     }
 
     /// The repository service, created on first use. `None` if the account
-    /// is unknown (the signature check will reject the request).
+    /// is unknown (the signature check will reject the request) and the
+    /// request is not an anonymous read of a public bucket.
     fn service(
         &self,
         cfg: &Rc<Config>,
         owner: &str,
         repo: &str,
+        public: bool,
     ) -> std::result::Result<Option<Rc<RepoService<WorkerPlatform>>>, String> {
         if let Some(s) = self.svc.borrow().clone() {
             return Ok(Some(s));
         }
-        let Some(account) = cfg.account(owner) else {
-            return Ok(None);
+        let (name, key, token) = match cfg.account(owner) {
+            Some(account) => {
+                let key = match &account.key_text {
+                    Some(k) => Some(
+                        crate::ssh::keys::parse_private_key(k)
+                            .map_err(|e| format!("SSH key for '{owner}': {}", e.msg))?,
+                    ),
+                    None => None,
+                };
+                (account.name.clone(), key, account.token.clone())
+            }
+            // A public bucket of an unconfigured owner: anonymous HTTPS reads only.
+            None if public => (owner.to_string(), None, None),
+            None => return Ok(None),
         };
-        let key = crate::ssh::keys::parse_private_key(&account.key_text)
-            .map_err(|e| format!("SSH key for '{owner}': {}", e.msg))?;
         let p = WorkerPlatform {
             kv: self.env.kv("BLOB_META").ok(),
             sql: Some(self.state.storage().sql()),
         };
-        let svc = Rc::new(RepoService::new(p, cfg.clone(), &account.name, repo, key));
+        let svc = Rc::new(RepoService::new(p, cfg.clone(), &name, repo, key, token));
         *self.svc.borrow_mut() = Some(svc.clone());
         Ok(Some(svc))
+    }
+
+    /// Schedule the keepalive alarm while SSH connections are open.
+    async fn schedule_keepalive(&self, cfg: &Config, svc: &RepoService<WorkerPlatform>) {
+        if cfg.ssh_keepalive_secs == 0 || self.alarm_set.get() || svc.ssh_open() == 0 {
+            return;
+        }
+        let at = Duration::from_secs(cfg.ssh_keepalive_secs);
+        if self.state.storage().set_alarm(at).await.is_ok() {
+            self.alarm_set.set(true);
+        }
     }
 }
 
@@ -527,6 +930,7 @@ impl DurableObject for RepoObject {
             env,
             cfg: RefCell::new(None),
             svc: RefCell::new(None),
+            alarm_set: Cell::new(false),
         }
     }
 
@@ -537,7 +941,20 @@ impl DurableObject for RepoObject {
         };
         let owner = req.headers().get(H_OWNER)?.unwrap_or_default();
         let repo = req.headers().get(H_REPO)?.unwrap_or_default();
-        let svc = match self.service(&cfg, &owner, &repo) {
+        // Only the front worker sets this header (it strips client copies).
+        let public: Option<PublicBucket> = match req.headers().get(H_PUBLIC)? {
+            Some(name) => match cfg.public_bucket(&name) {
+                Some(pb)
+                    if pb.owner.eq_ignore_ascii_case(&owner)
+                        && pb.repo.eq_ignore_ascii_case(&repo) =>
+                {
+                    Some(pb.clone())
+                }
+                _ => return plain_error(403, "AccessDenied", "Access Denied"),
+            },
+            None => None,
+        };
+        let svc = match self.service(&cfg, &owner, &repo, public.is_some()) {
             Ok(s) => s,
             Err(e) => return plain_error(500, "InternalError", &e),
         };
@@ -548,13 +965,25 @@ impl DurableObject for RepoObject {
                 .rsplit('/')
                 .next()
                 .and_then(crate::git::object::Oid::from_hex);
+            let raw_failed = req
+                .headers()
+                .get(H_RAW_FAILED)?
+                .and_then(|s| s.parse::<u16>().ok());
             return match (svc, oid) {
-                (Some(s), Some(oid)) => match s.blob(oid).await {
-                    Ok(data) => Response::from_bytes(
-                        Rc::try_unwrap(data).unwrap_or_else(|rc| (*rc).clone()),
-                    ),
-                    Err(e) => plain_error(500, "InternalError", &e.msg),
-                },
+                (Some(s), Some(oid)) => {
+                    if let Some(status) = raw_failed {
+                        s.raw_failed(status);
+                    }
+                    match s.blob(oid).await {
+                        Ok(data) => Response::from_bytes(
+                            Rc::try_unwrap(data).unwrap_or_else(|rc| (*rc).clone()),
+                        ),
+                        Err(e) => {
+                            let e = crate::s3::S3Error::from(e);
+                            plain_error(e.status, e.code, &e.message)
+                        }
+                    }
+                }
                 _ => plain_error(400, "InvalidRequest", "bad internal blob request"),
             };
         }
@@ -579,7 +1008,12 @@ impl DurableObject for RepoObject {
             headers,
         };
         let resp = match &svc {
-            Some(s) => handle(&s.p, &cfg, Some(s), &http, body, edge).await,
+            Some(s) => {
+                s.last_request.set(Date::now().as_millis());
+                let r = handle(&s.p, &cfg, Some(s), &http, body, edge, public.as_ref()).await;
+                self.schedule_keepalive(&cfg, s).await;
+                r
+            }
             None => {
                 handle(
                     &WorkerPlatform {
@@ -591,10 +1025,29 @@ impl DurableObject for RepoObject {
                     &http,
                     body,
                     edge,
+                    public.as_ref(),
                 )
                 .await
             }
         };
         to_response(resp)
+    }
+
+    /// Keepalive: ping idle SSH connections, so the next request does not
+    /// pay for a handshake, while the repository is in use.
+    async fn alarm(&self) -> worker::Result<Response> {
+        self.alarm_set.set(false);
+        let (Ok(cfg), Some(svc)) = (self.config(), self.svc.borrow().clone()) else {
+            return Response::empty();
+        };
+        let idle = Date::now()
+            .as_millis()
+            .saturating_sub(svc.last_request.get());
+        if idle > KEEPALIVE_WINDOW_MS {
+            return Response::empty(); // let the object go to sleep
+        }
+        svc.keepalive().await;
+        self.schedule_keepalive(&cfg, &svc).await;
+        Response::empty()
     }
 }

@@ -153,7 +153,7 @@ fn edit_tree(
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    Object { key: String, oid: Oid },
+    Object { key: String, oid: Oid, mode: u32 },
     Prefix(String),
 }
 
@@ -239,7 +239,11 @@ fn walk(
                     continue;
                 }
             }
-            items.push(Item::Object { key, oid: e.oid });
+            items.push(Item::Object {
+                key,
+                oid: e.oid,
+                mode: e.mode,
+            });
             if items.len() > p.max {
                 return Ok(true);
             }

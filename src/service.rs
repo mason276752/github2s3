@@ -6,20 +6,28 @@
 //! * ref heads with single-flight `ls-refs`, updated by our own pushes and by
 //!   every receive-pack advertisement;
 //! * immutable, oid-keyed caches: commits, trees (fetched lazily, only along
-//!   the paths a request touches), blob sizes/MD5s and small blobs;
+//!   the paths a request touches), blob sizes and small blobs;
 //! * a per-ref write queue that merges concurrent writes into one commit and
 //!   pushes it with compare-and-swap, without reading before writing.
+//!
+//! Git runs over smart HTTP when it can (no SSH crypto in wasm): reads for
+//! public repositories or with the account's token, writes with the token.
+//! SSH is the fallback and the default for writes without a token. With a
+//! token, large blobs are uploaded with the GitHub REST API (GitHub hashes
+//! them) and directory listings bring every file's size.
 
-use crate::config::Config;
+use crate::config::{Config, Transport};
 use crate::error::{Error, ErrorKind, Result};
+use crate::git::http::{basic_token, Endpoint, HttpIo, USER_AGENT};
 use crate::git::object::{
     empty_tree, encode_commit, hash_object, parse_commit, Ident, Kind, Object, ObjectStore, Oid,
     TreeEntry,
 };
 use crate::git::pack::{PackData, PackObject, PackParser};
-use crate::git::protocol::{ReceivePack, RefEntry, RefUpdate, UploadPack};
+use crate::git::protocol::{PushReport, ReceivePack, RefEntry, RefUpdate, UploadPack};
 use crate::git::tree::{apply_edits, Edit};
-use crate::platform::Platform;
+use crate::git::GitIo;
+use crate::platform::{HttpExchange, Platform};
 use crate::repo::{split_key, BlobMeta, RefSpec};
 use crate::ssh::{Channel, Session};
 use crate::{bail, err};
@@ -31,6 +39,10 @@ use std::rc::Rc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 const MAX_ATTEMPTS: usize = 6;
+/// How long HTTP reads / raw downloads stay off after they were refused.
+const OFF_MS: u64 = 5 * 60 * 1000;
+/// How long the REST API stays off after a failure (e.g. a rate limit).
+const API_OFF_MS: u64 = 60 * 1000;
 
 /// A request waiting on an in-flight `ls-refs` for the same ref.
 type HeadWaiter = oneshot::Sender<Result<Option<Oid>>>;
@@ -283,6 +295,13 @@ pub struct Stats {
     pub pushes: Cell<u64>,
     pub commits: Cell<u64>,
     pub writes: Cell<u64>,
+    /// Git requests over smart HTTP.
+    pub http: Cell<u64>,
+    /// Blob sizes read with HEAD requests to the raw file host.
+    pub raw_heads: Cell<u64>,
+    /// Blobs uploaded / tree listings read with the GitHub REST API.
+    pub api_blobs: Cell<u64>,
+    pub api_trees: Cell<u64>,
 }
 
 fn bump(c: &Cell<u64>, n: u64) {
@@ -304,8 +323,23 @@ pub struct RepoService<P: Platform> {
     pub owner: String,
     pub repo: String,
     pub path: String,
-    key: PrivateKey,
+    key: Option<PrivateKey>,
+    token: Option<String>,
     pub stats: Stats,
+    /// Time of the last client request (keepalive decides when to stop).
+    pub last_request: Cell<u64>,
+
+    /// upload-pack v2 capabilities of the smart HTTP endpoint.
+    http_caps: RefCell<Option<Vec<String>>>,
+    /// Smart HTTP reads were refused: use SSH until then.
+    http_read_off_until: Cell<u64>,
+    /// The raw file host refused this repository: skip it until then.
+    raw_off_until: Cell<u64>,
+    /// The REST API failed: skip it until then.
+    api_off_until: Cell<u64>,
+    /// Blobs uploaded with the REST API that no pushed commit references
+    /// yet: the server has them, but a push may still have to carry them.
+    api_blobs: RefCell<HashSet<Oid>>,
 
     idle: RefCell<Vec<Conn<P::Stream>>>,
     open: Cell<usize>,
@@ -326,7 +360,16 @@ pub struct RepoService<P: Platform> {
 }
 
 impl<P: Platform> RepoService<P> {
-    pub fn new(p: P, cfg: Rc<Config>, owner: &str, repo: &str, key: PrivateKey) -> Self {
+    /// `key` (SSH) and `token` (HTTPS) are both optional: without either,
+    /// only public repositories can be read, over HTTPS.
+    pub fn new(
+        p: P,
+        cfg: Rc<Config>,
+        owner: &str,
+        repo: &str,
+        key: Option<PrivateKey>,
+        token: Option<String>,
+    ) -> Self {
         let path = cfg.repo_path(owner, repo);
         Self {
             p,
@@ -335,7 +378,14 @@ impl<P: Platform> RepoService<P> {
             repo: repo.to_string(),
             path,
             key,
+            token,
             stats: Stats::default(),
+            last_request: Cell::new(0),
+            http_caps: RefCell::default(),
+            http_read_off_until: Cell::new(0),
+            raw_off_until: Cell::new(0),
+            api_off_until: Cell::new(0),
+            api_blobs: RefCell::default(),
             idle: RefCell::default(),
             open: Cell::new(0),
             waiters: RefCell::default(),
@@ -356,7 +406,7 @@ impl<P: Platform> RepoService<P> {
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
         format!(
-            "build={} connects={} ls-refs={} fetches={} fetched-objects={} pushes={} commits={} writes={}",
+            "build={} connects={} ls-refs={} fetches={} fetched-objects={} pushes={} commits={} writes={} http={} raw-heads={} api-blobs={} api-trees={}",
             option_env!("GITHUB2S3_BUILD").unwrap_or("dev"),
             s.connects.get(),
             s.ls_refs.get(),
@@ -364,7 +414,11 @@ impl<P: Platform> RepoService<P> {
             s.fetched_objects.get(),
             s.pushes.get(),
             s.commits.get(),
-            s.writes.get()
+            s.writes.get(),
+            s.http.get(),
+            s.raw_heads.get(),
+            s.api_blobs.get(),
+            s.api_trees.get()
         )
     }
 
@@ -387,8 +441,15 @@ impl<P: Platform> RepoService<P> {
                 continue;
             }
             if self.open.get() < self.cfg.ssh_pool_size {
+                let key = self.key.as_ref().ok_or_else(|| {
+                    err!(
+                        Auth,
+                        "no SSH key is configured for '{}' (needed for this operation)",
+                        self.owner
+                    )
+                })?;
                 self.open.set(self.open.get() + 1);
-                match crate::repo::connect(&self.p, &self.cfg, &self.key).await {
+                match crate::repo::connect(&self.p, &self.cfg, key).await {
                     Ok(sess) => {
                         bump(&self.stats.connects, 1);
                         return Ok(Conn {
@@ -422,6 +483,11 @@ impl<P: Platform> RepoService<P> {
         self.wake_one();
     }
 
+    /// SSH connections currently open (idle or in use).
+    pub fn ssh_open(&self) -> usize {
+        self.open.get()
+    }
+
     fn wake_one(&self) {
         loop {
             let next = self.waiters.borrow_mut().pop_front();
@@ -446,6 +512,16 @@ impl<P: Platform> RepoService<P> {
     // -------------------------------------------------------------- primitive git reads
 
     pub async fn ls_refs(&self, prefixes: &[&str]) -> Result<Vec<RefEntry>> {
+        if self.http_reads() {
+            match self.http_ls_refs(prefixes).await {
+                Ok(r) => {
+                    bump(&self.stats.ls_refs, 1);
+                    return Ok(r);
+                }
+                Err(e) if self.ssh_fallback(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -467,13 +543,24 @@ impl<P: Platform> RepoService<P> {
         deepen: Option<u32>,
         filter: Option<&str>,
     ) -> Result<ObjectStore> {
+        if self.http_reads() {
+            match self.http_fetch(wants, haves, deepen, filter).await {
+                Ok(store) => {
+                    bump(&self.stats.fetches, 1);
+                    bump(&self.stats.fetched_objects, store.objects.len() as u64);
+                    return Ok(store);
+                }
+                Err(e) if self.ssh_fallback(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut attempt = 0;
         loop {
             attempt += 1;
             let mut conn = self.acquire().await?;
             let r = async {
                 let mut up = conn.upload(&self.path).await?;
-                let mut parser = PackParser::new(self.cfg.max_fetch_bytes);
+                let mut parser = PackParser::new(self.cfg.max_fetch_bytes).without_checksum();
                 up.fetch_with_haves(wants, haves, deepen, filter, &mut parser)
                     .await?;
                 parser.finish()
@@ -488,6 +575,290 @@ impl<P: Platform> RepoService<P> {
                     return Ok(store);
                 }
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- smart HTTP
+
+    fn endpoint(&self, repo: &str) -> Option<Endpoint> {
+        let base = self.cfg.http_base.as_ref()?;
+        Some(Endpoint {
+            base: format!("{base}/{}.git", self.cfg.http_repo(&self.owner, repo)),
+            auth: self.token.as_deref().map(basic_token),
+        })
+    }
+
+    /// Whether reads go over smart HTTP (public repositories need no token).
+    fn http_reads(&self) -> bool {
+        match self.cfg.transport {
+            Transport::Ssh => false,
+            Transport::Https => self.cfg.http_base.is_some(),
+            Transport::Auto => {
+                self.cfg.http_base.is_some()
+                    && (self.key.is_none() || self.now_ms() >= self.http_read_off_until.get())
+            }
+        }
+    }
+
+    /// Whether pushes go over smart HTTP (needs a token, except with
+    /// `GIT_TRANSPORT=https` where the host decides).
+    fn http_writes(&self) -> bool {
+        match self.cfg.transport {
+            Transport::Ssh => false,
+            Transport::Https => self.cfg.http_base.is_some(),
+            Transport::Auto => {
+                self.cfg.http_base.is_some() && (self.token.is_some() || self.key.is_none())
+            }
+        }
+    }
+
+    /// After a failed HTTP read: retry it over SSH? A refusal (private
+    /// repository without a token) keeps reads on SSH for a while.
+    fn ssh_fallback(&self, e: &Error) -> bool {
+        if self.cfg.transport != Transport::Auto || self.key.is_none() {
+            return false;
+        }
+        match e.kind {
+            ErrorKind::Auth | ErrorKind::RepoNotFound => {
+                self.http_read_off_until.set(self.now_ms() + OFF_MS);
+                true
+            }
+            ErrorKind::Io | ErrorKind::Protocol => true,
+            _ => false,
+        }
+    }
+
+    /// An upload-pack client on the HTTP endpoint of `repo`. The
+    /// capabilities of our own repository are fetched once.
+    async fn http_upload(&self, repo: &str) -> Result<UploadPack<HttpIo<'_, P>>> {
+        let ep = self
+            .endpoint(repo)
+            .ok_or_else(|| err!(Config, "GIT_HTTP_BASE is not configured"))?;
+        let own = repo == self.repo;
+        if own {
+            if let Some(caps) = self.http_caps.borrow().clone() {
+                return Ok(UploadPack::resume(
+                    ep.rpc(&self.p, "git-upload-pack", Vec::new()),
+                    caps,
+                ));
+            }
+        }
+        bump(&self.stats.http, 1);
+        let adv = ep.advertisement(&self.p, "git-upload-pack").await?;
+        let up = UploadPack::handshake(ep.rpc(&self.p, "git-upload-pack", adv)).await?;
+        if own {
+            *self.http_caps.borrow_mut() = Some(up.caps.clone());
+        }
+        Ok(up)
+    }
+
+    async fn http_ls_refs(&self, prefixes: &[&str]) -> Result<Vec<RefEntry>> {
+        let mut up = self.http_upload(&self.repo).await?;
+        bump(&self.stats.http, 1);
+        up.ls_refs(prefixes).await
+    }
+
+    async fn http_fetch(
+        &self,
+        wants: &[Oid],
+        haves: &[Oid],
+        deepen: Option<u32>,
+        filter: Option<&str>,
+    ) -> Result<ObjectStore> {
+        let mut up = self.http_upload(&self.repo).await?;
+        bump(&self.stats.http, 1);
+        let mut parser = PackParser::new(self.cfg.max_fetch_bytes).without_checksum();
+        up.fetch_with_haves(wants, haves, deepen, filter, &mut parser)
+            .await?;
+        parser.finish()
+    }
+
+    // -------------------------------------------------------------- raw files
+
+    /// URL of `key` at `commit` on the raw file host, unless it is off.
+    /// Content is addressed by commit, so it can be served from anywhere.
+    pub fn raw_url(&self, commit: Oid, key: &str) -> Option<String> {
+        let base = self.cfg.raw_base.as_ref()?;
+        if self.now_ms() < self.raw_off_until.get() {
+            return None;
+        }
+        Some(format!(
+            "{base}/{}/{commit}/{}",
+            self.cfg.http_repo(&self.owner, &self.repo),
+            crate::util::aws_uri_encode(key.as_bytes(), true)
+        ))
+    }
+
+    /// `Authorization` value for the raw file host (private repositories).
+    pub fn raw_auth(&self) -> Option<String> {
+        self.token.as_ref().map(|t| format!("token {t}"))
+    }
+
+    /// The raw host answered `status` for a file we know exists: refusals
+    /// (private repository, no token) turn raw downloads off for a while.
+    pub fn raw_failed(&self, status: u16) {
+        if matches!(status, 401 | 403 | 404) {
+            self.raw_off_until.set(self.now_ms() + OFF_MS);
+        }
+    }
+
+    /// Size of a file from a HEAD request to the raw host.
+    async fn raw_size(&self, url: &str) -> Option<u64> {
+        bump(&self.stats.raw_heads, 1);
+        let mut headers = vec![
+            ("user-agent".to_string(), USER_AGENT.to_string()),
+            // Content-Length must be the size of the content, not of a gzip.
+            ("accept-encoding".to_string(), "identity".to_string()),
+        ];
+        if let Some(a) = self.raw_auth() {
+            headers.push(("authorization".into(), a));
+        }
+        let mut ex = self.p.http("HEAD", url, &headers, false).await.ok()?;
+        let head = ex.response().await.ok()?;
+        if head.status != 200 {
+            self.raw_failed(head.status);
+            return None;
+        }
+        if head
+            .header("content-encoding")
+            .is_some_and(|e| !e.eq_ignore_ascii_case("identity"))
+        {
+            return None;
+        }
+        head.header("content-length")?.parse().ok()
+    }
+
+    // -------------------------------------------------------------- REST API
+
+    /// The REST API of this repository, if configured, authorized and not
+    /// switched off after a failure.
+    fn api(&self) -> Option<crate::github::Api<'_>> {
+        let base = self.cfg.api_base.as_ref()?;
+        let token = self.token.as_deref()?;
+        if self.now_ms() < self.api_off_until.get() {
+            return None;
+        }
+        Some(crate::github::Api {
+            repo_url: format!(
+                "{base}/repos/{}",
+                self.cfg.http_repo(&self.owner, &self.repo)
+            ),
+            token,
+        })
+    }
+
+    fn api_failed(&self) {
+        self.api_off_until.set(self.now_ms() + API_OFF_MS);
+    }
+
+    /// Upload a large blob with the REST API and return its id (computed by
+    /// GitHub), so it is neither hashed nor packed here. `None` when the
+    /// blob is small, the API is unavailable or the upload failed: the
+    /// caller then hashes the blob and pushes it as usual.
+    pub async fn upload_blob(&self, slices: &[&[u8]]) -> Option<Oid> {
+        let min = self.cfg.api_blob_min?;
+        if slices.iter().map(|s| s.len()).sum::<usize>() < min {
+            return None;
+        }
+        let api = self.api()?;
+        bump(&self.stats.api_blobs, 1);
+        match api.create_blob(&self.p, slices).await {
+            Ok(oid) => {
+                self.known.borrow_mut().insert(oid);
+                self.api_blobs.borrow_mut().insert(oid);
+                Some(oid)
+            }
+            Err(_) => {
+                self.api_failed();
+                None
+            }
+        }
+    }
+
+    /// The blob was uploaded with the REST API but a push could not use it:
+    /// send it in the pack from now on.
+    fn forget_api_blobs(&self, oids: &[Oid]) {
+        let mut known = self.known.borrow_mut();
+        let mut api = self.api_blobs.borrow_mut();
+        for o in oids {
+            known.remove(o);
+            api.remove(o);
+        }
+    }
+
+    /// Sizes of blobs of `view` from one REST tree listing: the deepest
+    /// directory holding all of `files` (recursively only when needed).
+    /// Every size of the listing is kept in memory for later pages.
+    async fn api_sizes(&self, view: &View, files: &[(Oid, &str)]) -> HashMap<Oid, BlobMeta> {
+        let mut out = HashMap::new();
+        let (Some(api), Some(root)) = (self.api(), view.root) else {
+            return out;
+        };
+        let dirs: Vec<Vec<&str>> = files
+            .iter()
+            .map(|(_, k)| {
+                let mut c: Vec<&str> = k.split('/').collect();
+                c.pop();
+                c
+            })
+            .collect();
+        let mut common: Vec<&str> = dirs.first().cloned().unwrap_or_default();
+        for d in &dirs[1..] {
+            let n = common.iter().zip(d).take_while(|(a, b)| a == b).count();
+            common.truncate(n);
+        }
+        let recursive = dirs.iter().any(|d| d.len() > common.len());
+        let dir = common.join("/");
+        let tree = if dir.is_empty() {
+            Some(root)
+        } else {
+            self.with_trees(false, |t| t.lookup(&root, &dir))
+                .await
+                .ok()
+                .flatten()
+                .filter(|e| e.is_tree())
+                .map(|e| e.oid)
+        };
+        let Some(tree) = tree else {
+            return out;
+        };
+        bump(&self.stats.api_trees, 1);
+        let listed = match api.tree_sizes(&self.p, tree, recursive).await {
+            Ok((sizes, _truncated)) => sizes,
+            Err(_) => {
+                self.api_failed();
+                return out;
+            }
+        };
+        let wanted: HashSet<Oid> = files.iter().map(|(o, _)| *o).collect();
+        {
+            let mut metas = self.metas.borrow_mut();
+            for (oid, size) in &listed {
+                let m = BlobMeta { size: *size };
+                metas.insert(*oid, m);
+                if wanted.contains(oid) {
+                    out.insert(*oid, m);
+                }
+            }
+        }
+        // Persist only what was asked for (KV writes are limited).
+        for (oid, m) in &out {
+            crate::repo::cache_meta(&self.p, oid, m).await;
+        }
+        out
+    }
+
+    // -------------------------------------------------------------- keepalive
+
+    /// Ping idle SSH connections so the next request does not pay for a new
+    /// handshake. Connections that fail are dropped.
+    pub async fn keepalive(&self) {
+        let conns: Vec<Conn<P::Stream>> = self.idle.borrow_mut().drain(..).collect();
+        for mut c in conns {
+            match c.sess.keepalive().await {
+                Ok(()) => self.release(Some(c)),
+                Err(_) => self.release(None),
             }
         }
     }
@@ -786,8 +1157,8 @@ impl<P: Platform> RepoService<P> {
         Ok(data)
     }
 
-    /// Size + MD5 for blobs: memory, then the platform cache (KV), then fetch.
-    pub async fn metas(&self, oids: &[Oid]) -> Result<HashMap<Oid, BlobMeta>> {
+    /// Sizes known without asking git: memory, then the platform cache (KV).
+    async fn cached_metas(&self, oids: &[Oid]) -> (HashMap<Oid, BlobMeta>, Vec<Oid>) {
         let mut out = HashMap::new();
         let mut unknown = Vec::new();
         for o in oids.iter().copied().collect::<HashSet<_>>() {
@@ -799,7 +1170,7 @@ impl<P: Platform> RepoService<P> {
             }
         }
         if unknown.is_empty() {
-            return Ok(out);
+            return (out, unknown);
         }
         let keys: Vec<String> = unknown.iter().map(|o| format!("blob-meta:{o}")).collect();
         let cached = futures_util::future::join_all(keys.iter().map(|k| self.p.cache_get(k))).await;
@@ -813,6 +1184,70 @@ impl<P: Platform> RepoService<P> {
                 None => missing.push(o),
             }
         }
+        (out, missing)
+    }
+
+    /// Blob sizes: memory, then the platform cache (KV), then fetch the blobs.
+    pub async fn metas(&self, oids: &[Oid]) -> Result<HashMap<Oid, BlobMeta>> {
+        let (mut out, missing) = self.cached_metas(oids).await;
+        out.extend(self.fetch_metas(&missing).await?);
+        Ok(out)
+    }
+
+    /// Like [`metas`](Self::metas) for files of `view`, trying cheaper
+    /// sources before downloading blobs: with a token, one REST tree listing
+    /// for several files; otherwise (or for what is left) HEAD requests to
+    /// the raw file host for a few files. Symbolic links are never asked
+    /// from the raw host (it may follow them).
+    pub async fn metas_at(
+        &self,
+        view: &View,
+        files: &[(Oid, &str, u32)],
+    ) -> Result<HashMap<Oid, BlobMeta>> {
+        let oids: Vec<Oid> = files.iter().map(|f| f.0).collect();
+        let (mut out, mut missing) = self.cached_metas(&oids).await;
+        let path_of = |o: &Oid| files.iter().find(|f| f.0 == *o);
+        if missing.len() > 1 {
+            let wanted: Vec<(Oid, &str)> = missing
+                .iter()
+                .filter_map(|o| path_of(o).map(|f| (f.0, f.1)))
+                .collect();
+            out.extend(self.api_sizes(view, &wanted).await);
+            missing.retain(|o| !out.contains_key(o));
+        }
+        if let Some(c) = view
+            .commit
+            .filter(|_| !missing.is_empty() && missing.len() <= self.cfg.raw_head_max)
+        {
+            let probes: Vec<(Oid, String)> = missing
+                .iter()
+                .filter_map(|o| {
+                    let (_, key, mode) = path_of(o)?;
+                    if *mode == crate::git::object::MODE_LINK {
+                        return None;
+                    }
+                    Some((*o, self.raw_url(c, key)?))
+                })
+                .collect();
+            let sizes =
+                futures_util::future::join_all(probes.iter().map(|(_, url)| self.raw_size(url)))
+                    .await;
+            for ((oid, _), size) in probes.into_iter().zip(sizes) {
+                if let Some(size) = size {
+                    let m = BlobMeta { size };
+                    self.remember_meta(oid, m, true).await;
+                    out.insert(oid, m);
+                }
+            }
+            missing.retain(|o| !out.contains_key(o));
+        }
+        out.extend(self.fetch_metas(&missing).await?);
+        Ok(out)
+    }
+
+    /// Download blobs to learn their sizes (and keep the small ones).
+    async fn fetch_metas(&self, missing: &[Oid]) -> Result<HashMap<Oid, BlobMeta>> {
+        let mut out = HashMap::new();
         for batch in missing.chunks(100) {
             let store = self.fetch(batch, &[], None, None).await?;
             let mut fresh = Vec::new();
@@ -848,6 +1283,19 @@ impl<P: Platform> RepoService<P> {
         version: Option<Oid>,
         key: &str,
     ) -> Result<(Oid, Vec<u8>)> {
+        let max = self.cfg.max_fetch_bytes;
+        if self.http_reads() {
+            let r = async {
+                let mut up = self.http_upload(repo).await?;
+                bump(&self.stats.http, 3);
+                foreign_read(&mut up, spec, version, key, max).await
+            }
+            .await;
+            match r {
+                Err(e) if self.ssh_fallback(&e) => {}
+                r => return r,
+            }
+        }
         let path = self.cfg.repo_path(&self.owner, repo);
         let mut conn = self.acquire().await?;
         let r = async {
@@ -859,44 +1307,9 @@ impl<P: Platform> RepoService<P> {
                 )
                 .await?;
             let mut up = UploadPack::handshake(conn.sess.channel(id)).await?;
-            let commit = match version {
-                Some(v) => v,
-                None => {
-                    let target = match spec {
-                        RefSpec::Default => "HEAD".to_string(),
-                        RefSpec::Ref(r) => r.clone(),
-                    };
-                    let refs = up.ls_refs(&[&target]).await?;
-                    refs.iter()
-                        .find(|r| r.name == target)
-                        .and_then(|r| r.oid)
-                        .ok_or_else(|| err!(NotFound, "The specified key does not exist."))?
-                }
-            };
-            let mut parser = PackParser::new(self.cfg.max_fetch_bytes);
-            up.fetch(&[commit], Some(1), Some("blob:none"), &mut parser)
-                .await?;
-            let store = parser.finish()?;
-            let info = parse_commit(
-                &store
-                    .get(&commit)
-                    .ok_or_else(|| err!(NotFound, "version not found"))?
-                    .data,
-            )?;
-            let e = store
-                .lookup(&info.tree, key)?
-                .filter(|e| e.is_blob())
-                .ok_or_else(|| err!(NotFound, "The specified key does not exist."))?;
-            let mut parser = PackParser::new(self.cfg.max_fetch_bytes);
-            up.fetch(&[e.oid], None, None, &mut parser).await?;
-            let mut store = parser.finish()?;
-            let data = store
-                .objects
-                .remove(&e.oid)
-                .ok_or_else(|| err!(Protocol, "blob missing"))?
-                .data;
+            let r = foreign_read(&mut up, spec, version, key, max).await?;
             up.io.close().await?;
-            Ok((e.oid, data))
+            Ok(r)
         }
         .await;
         self.finish(conn, &r);
@@ -1022,6 +1435,8 @@ impl<P: Platform> RepoService<P> {
             let mut new_root = None;
             let mut statuses: Vec<Result<Vec<Oid>>> = reqs.iter().map(|_| Ok(vec![])).collect();
             let mut sent_blobs = Vec::new();
+            // Blobs left out because they were uploaded with the REST API.
+            let mut api_skipped: Vec<Oid> = Vec::new();
             match special {
                 Special::EnsureRef => {
                     if view.commit.is_some() {
@@ -1095,6 +1510,7 @@ impl<P: Platform> RepoService<P> {
                     }
                     // Only send blobs the server does not have and trees we created.
                     let known = self.known.borrow();
+                    let uploaded = self.api_blobs.borrow();
                     let mut sent = HashSet::new();
                     for (req, st) in reqs.iter().zip(&statuses) {
                         if st.is_err() {
@@ -1102,16 +1518,22 @@ impl<P: Platform> RepoService<P> {
                         }
                         for op in &req.ops {
                             if let Op::Put { content, oid, .. } = op {
-                                if !known.contains(oid) && sent.insert(*oid) {
+                                if !sent.insert(*oid) {
+                                    continue;
+                                }
+                                if !known.contains(oid) {
                                     objects.push(PackObject {
                                         kind: Kind::Blob,
                                         data: PackData::Chunks(content.slices()),
                                     });
                                     sent_blobs.push(*oid);
+                                } else if uploaded.contains(oid) {
+                                    api_skipped.push(*oid);
                                 }
                             }
                         }
                     }
+                    drop(uploaded);
                     drop(known);
                     if plan.root.is_none() {
                         objects.push(PackObject {
@@ -1176,6 +1598,13 @@ impl<P: Platform> RepoService<P> {
             match outcome {
                 Ok(PushOutcome::Accepted) => {
                     bump(&self.stats.commits, 1);
+                    {
+                        // Now referenced by a commit: like any other blob.
+                        let mut uploaded = self.api_blobs.borrow_mut();
+                        for o in &api_skipped {
+                            uploaded.remove(o);
+                        }
+                    }
                     self.set_head(name, new_commit);
                     if let (Some(c), Some(root)) = (new_commit, new_root) {
                         self.commits.borrow_mut().insert(
@@ -1216,6 +1645,16 @@ impl<P: Platform> RepoService<P> {
                     fresh = true;
                     last = reason;
                 }
+                // The server did not accept a reference to a blob uploaded
+                // with the REST API (not yet reachable): send it this time.
+                Ok(PushOutcome::Rejected(reason)) if !api_skipped.is_empty() => {
+                    self.forget_api_blobs(&api_skipped);
+                    last = reason;
+                }
+                Err(e) if e.kind == ErrorKind::Rejected && !api_skipped.is_empty() => {
+                    self.forget_api_blobs(&api_skipped);
+                    last = e.msg;
+                }
                 Ok(PushOutcome::Rejected(reason)) => {
                     bail!(Rejected, "push to {name} was rejected: {reason}")
                 }
@@ -1255,6 +1694,22 @@ impl<P: Platform> RepoService<P> {
         objects: &[PackObject<'_>],
         check: Option<(&str, Option<Oid>)>,
     ) -> Result<PushOutcome> {
+        if self.http_writes() {
+            let ep = self
+                .endpoint(&self.repo)
+                .ok_or_else(|| err!(Config, "GIT_HTTP_BASE is not configured"))?;
+            bump(&self.stats.http, 1);
+            let adv = ep.advertisement(&self.p, "git-receive-pack").await?;
+            let rp = ReceivePack::handshake(ep.rpc(&self.p, "git-receive-pack", adv)).await?;
+            if let Some(moved) = self.check_advertisement(&rp.refs, check) {
+                // Nothing was sent; a stateless endpoint needs no abort.
+                return Ok(moved);
+            }
+            bump(&self.stats.pushes, 1);
+            bump(&self.stats.http, 1);
+            let (_, report) = rp.push(updates, objects, self.cfg.pack_compress).await?;
+            return push_outcome(updates, report);
+        }
         let mut conn = self.acquire().await?;
         let r = async {
             let ch = conn
@@ -1262,36 +1717,94 @@ impl<P: Platform> RepoService<P> {
                 .exec(&format!("git-receive-pack '{}'", self.path), &[])
                 .await?;
             let rp = ReceivePack::handshake(ch).await?;
-            {
-                // The advertisement is an authoritative, free snapshot of all refs.
-                let tracked: Vec<String> = self.heads.borrow().keys().cloned().collect();
-                for name in tracked {
-                    self.set_head(&name, rp.refs.get(&name).copied());
-                }
-            }
-            if let Some((name, expected)) = check {
-                let actual = rp.refs.get(name).copied();
-                // A missing ref may just be hidden from the advertisement; let the push decide.
-                if actual.is_some() && actual != expected {
-                    rp.abort().await?.close().await?;
-                    return Ok(PushOutcome::Moved(actual));
-                }
+            if let Some(moved) = self.check_advertisement(&rp.refs, check) {
+                rp.abort().await?.close().await?;
+                return Ok(moved);
             }
             bump(&self.stats.pushes, 1);
-            let (io, report) = rp.push(updates, objects).await?;
+            let (io, report) = rp.push(updates, objects, self.cfg.pack_compress).await?;
             io.close().await?;
-            if let Some(e) = report.unpack_error {
-                bail!(Rejected, "git server failed to unpack objects: {e}");
-            }
-            Ok(match report.rejection(&updates[0].name) {
-                None => PushOutcome::Accepted,
-                Some(reason) => PushOutcome::Rejected(reason),
-            })
+            push_outcome(updates, report)
         }
         .await;
         self.finish(conn, &r);
         r
     }
+
+    /// Learn every tracked head from a receive-pack advertisement (an
+    /// authoritative, free snapshot), and report whether the pushed ref has
+    /// moved since the commit was planned.
+    fn check_advertisement(
+        &self,
+        refs: &HashMap<String, Oid>,
+        check: Option<(&str, Option<Oid>)>,
+    ) -> Option<PushOutcome> {
+        let tracked: Vec<String> = self.heads.borrow().keys().cloned().collect();
+        for name in tracked {
+            self.set_head(&name, refs.get(&name).copied());
+        }
+        let (name, expected) = check?;
+        let actual = refs.get(name).copied();
+        // A missing ref may just be hidden from the advertisement; let the push decide.
+        (actual.is_some() && actual != expected).then_some(PushOutcome::Moved(actual))
+    }
+}
+
+fn push_outcome(updates: &[RefUpdate], report: PushReport) -> Result<PushOutcome> {
+    if let Some(e) = report.unpack_error {
+        bail!(Rejected, "git server failed to unpack objects: {e}");
+    }
+    Ok(match report.rejection(&updates[0].name) {
+        None => PushOutcome::Accepted,
+        Some(reason) => PushOutcome::Rejected(reason),
+    })
+}
+
+/// Resolve `key` at a ref or commit of another repository and fetch its blob.
+async fn foreign_read<I: GitIo>(
+    up: &mut UploadPack<I>,
+    spec: &RefSpec,
+    version: Option<Oid>,
+    key: &str,
+    max: usize,
+) -> Result<(Oid, Vec<u8>)> {
+    let commit = match version {
+        Some(v) => v,
+        None => {
+            let target = match spec {
+                RefSpec::Default => "HEAD".to_string(),
+                RefSpec::Ref(r) => r.clone(),
+            };
+            let refs = up.ls_refs(&[&target]).await?;
+            refs.iter()
+                .find(|r| r.name == target)
+                .and_then(|r| r.oid)
+                .ok_or_else(|| err!(NotFound, "The specified key does not exist."))?
+        }
+    };
+    let mut parser = PackParser::new(max).without_checksum();
+    up.fetch(&[commit], Some(1), Some("blob:none"), &mut parser)
+        .await?;
+    let store = parser.finish()?;
+    let info = parse_commit(
+        &store
+            .get(&commit)
+            .ok_or_else(|| err!(NotFound, "version not found"))?
+            .data,
+    )?;
+    let e = store
+        .lookup(&info.tree, key)?
+        .filter(|e| e.is_blob())
+        .ok_or_else(|| err!(NotFound, "The specified key does not exist."))?;
+    let mut parser = PackParser::new(max).without_checksum();
+    up.fetch(&[e.oid], None, None, &mut parser).await?;
+    let mut store = parser.finish()?;
+    let data = store
+        .objects
+        .remove(&e.oid)
+        .ok_or_else(|| err!(Protocol, "blob missing"))?
+        .data;
+    Ok((e.oid, data))
 }
 
 fn is_race(reason: &str) -> bool {

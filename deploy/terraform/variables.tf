@@ -41,10 +41,22 @@ variable "buckets" {
   default     = {}
 }
 
+variable "github_tokens" {
+  description = <<-EOT
+    GitHub account -> GitHub token (fine-grained token or GitHub App installation
+    token). Git then runs over HTTPS (no SSH crypto in wasm) and files of private
+    repositories can be downloaded from raw.githubusercontent.com. Only used
+    together with ssh_key_files; stored in the SSH_KEYS secret (and the state).
+  EOT
+  type        = map(string)
+  default     = {}
+  sensitive   = true
+}
+
 variable "ssh_keys_json" {
   description = <<-EOT
     Alternative to ssh_key_files for CI: the complete SSH_KEYS JSON
-    ({"account": "<private key>"} or {"account": {"key": ..., "buckets": [...]}}),
+    ({"account": "<private key>"} or {"account": {"key": ..., "token": ..., "buckets": [...]}}),
     e.g. from TF_VAR_ssh_keys_json. Leave both unset to manage the secret
     outside Terraform with `wrangler secret put SSH_KEYS`.
   EOT
@@ -68,7 +80,7 @@ variable "settings" {
 }
 
 variable "enable_kv_cache" {
-  description = "Create a KV namespace (BLOB_META) that persists blob sizes/MD5s across Durable Object restarts."
+  description = "Create a KV namespace (BLOB_META) that persists blob sizes across Durable Object restarts."
   type        = bool
   default     = true
 }

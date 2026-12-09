@@ -15,7 +15,7 @@ class_name = "RepoObject"
 tag = "v1"
 new_sqlite_classes = ["RepoObject"]
 
-# Optional: a KV namespace caching blob sizes/MD5s across Durable Object
+# Optional: a KV namespace caching blob sizes across Durable Object
 # restarts (content-addressed, so it never goes stale).
 # [[kv_namespaces]]
 # binding = "BLOB_META"
@@ -33,6 +33,15 @@ SSH_PORT = "22"
 # COMMIT_EMAIL = "github2s3@users.noreply.github.com"
 # S3_VHOST_DOMAIN = "s3.example.com"
 # CORS_ALLOW_ORIGIN = "*"
+# GIT_TRANSPORT = "auto"            # auto (HTTPS when possible) | ssh | https
+# RAW_BASE_URL = "off"              # disable raw.githubusercontent.com downloads
+# PACK_COMPRESSION = "auto"         # deflate blobs on push (default: none, saves CPU)
+# SSH_KEEPALIVE_SECS = "30"         # ping idle SSH connections from an alarm
+# API_BLOB_MIN_BYTES = "1048576"    # blobs this large go through the REST API (needs a token)
+# BENCH_ENDPOINT = "1"              # GET /__bench: CPU micro-benchmarks (debug only)
+# PUBLIC_BUCKETS = '{"photos": "alice/photos", "docs": {"repo": "alice/docs", "ref": "gh-pages", "list": true}}'
 
 # Secrets (set with `wrangler secret put SSH_KEYS`):
 #   SSH_KEYS = {"<github-account>": "<OpenSSH private key>"}
+#   or {"<github-account>": {"key": "<private key>", "token": "<GitHub token>"}}
+#   or, without SSH: {"<github-account>": {"token": "<GitHub token>", "secret": "<S3 secret key>"}}

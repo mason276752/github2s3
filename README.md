@@ -3,28 +3,30 @@
 English | [繁體中文](README.zh-TW.md)
 
 Turn a GitHub repository into S3-compatible object storage. It runs on Cloudflare Workers and is written in Rust, compiled to wasm.
-The Worker talks to GitHub's `git-upload-pack` / `git-receive-pack` directly over **SSH** (Workers TCP sockets).
+The Worker talks to GitHub's `git-upload-pack` / `git-receive-pack` directly: over **HTTPS** (git smart HTTP) when it can,
+otherwise over **SSH** (Workers TCP sockets); object bodies come from `raw.githubusercontent.com` first.
 **Every write is a commit**, and only the objects a request actually needs are fetched: history is never downloaded.
 
 | S3 parameter | Maps to |
 | --- | --- |
 | Access Key ID | GitHub user / organization (the repo owner) |
-| Secret Access Key | That account's SSH private key |
+| Secret Access Key | That account's SSH private key (or the configured `secret` of a token-only account) |
 | Bucket | Repository name |
 | Region | A branch or any ref (created automatically on the first write if it does not exist) |
 
 ```
 S3 clients ──▶ Front Worker (every edge location)
-                 │  ├ routes by access key + bucket
-                 │  └ serves GetObject bodies from the edge cache (blobs are addressed by oid, never stale)
+                 │  ├ routes by access key + bucket (unsigned GET/HEAD: by PUBLIC_BUCKETS)
+                 │  └ GetObject bodies come from: the edge cache → raw.githubusercontent.com (addressed by
+                 │    commit) → the Durable Object; the first two never pass through wasm
                  ▼
                Durable Object (one per repo, placed near GitHub in enam)
                  ├ SigV4 verification, S3 ↔ git tree mapping
-                 ├ SSH connection pool (persistent protocol v2 upload-pack channels)
-                 ├ commit / tree / blob metadata caches (all keyed by oid)
+                 ├ git smart HTTP (TLS done by the runtime), or an SSH connection pool (persistent protocol v2 upload-pack channels)
+                 ├ commit / tree / blob size caches (all keyed by oid)
                  ├ one write queue per ref: concurrent writes are merged into one commit
                  └ multipart parts staged in SQLite storage
-                 ▼ SSH :22 (curve25519, chacha20-poly1305 / AES-GCM, host key pinned to GitHub's published fingerprints)
+                 ▼ HTTPS, or SSH :22 (curve25519, chacha20-poly1305 / AES-GCM, host key pinned to GitHub's published fingerprints)
                github.com
 ```
 
@@ -54,10 +56,14 @@ sed '1d;$d' ~/.ssh/id_ed25519 | tr -d '\n'
 | Fetch every tree of the branch on a read | Only the trees along the key's path (`want <tree>` + `filter tree:0` = exactly 1 object), cached by oid |
 | Read the ref and trees before writing | No read: push directly from the head and trees in memory; the `receive-pack` ref advertisement is a free, authoritative state check and triggers a retry if stale |
 | N concurrent writes = N pushes + CAS conflict retries | Writes to the same ref are queued and merged: **N writes → 1 commit, 1 push** |
-| GET pulls the blob from GitHub every time | Edge Cache API (by blob oid) → Durable Object memory → GitHub only on a miss |
-| HEAD / List need size and MD5 | Recorded at write time; kept by oid in memory and (optionally) KV |
+| GET pulls the blob from GitHub every time | Edge Cache API (by blob oid) → `raw.githubusercontent.com` (addressed by commit SHA, streamed to the client without entering wasm) → git only as a fallback |
+| HEAD / List need size and MD5 | The ETag is the blob's git oid (which git computes anyway), so only the size is needed: recorded at write time, kept in memory and (optionally) KV; a few unknown ones are read with raw HEAD requests |
 | Multipart: parts pushed to git, pulled back and pushed again on completion (3× traffic) | Parts are staged in the Durable Object's SQLite; data goes to GitHub **once** |
-| Already-compressed content (jpg/png/zip/mp4…) is deflated anyway | Detected by magic bytes / entropy and stored as-is, saving wasm CPU |
+| Every blob is deflated on push (the most expensive step in wasm) | Sent as zlib stored blocks by default (a copy plus a checksum); GitHub repacks on its side. `PACK_COMPRESSION=auto` compresses again |
+| SSH key exchange, signatures and per-byte encryption run in wasm | HTTPS whenever possible (anonymous reads of public repos; reads and writes with an account token); TLS is done by the runtime |
+| The received pack's SHA-1 checksum is recomputed | Skipped: the transport (SSH MAC / TLS) already guarantees integrity |
+| Large writes hash the content twice (blob id and pack checksum) | With a token, blobs ≥ `API_BLOB_MIN_BYTES` (1 MiB by default) are uploaded with the REST API (`POST /git/blobs`) and GitHub computes the id; the push then carries only trees and the commit. Only base64 is left in wasm |
+| Listing files written by others looks up sizes one by one | With a token, one REST tree listing (`GET /git/trees`) brings the sizes of a whole directory |
 
 ### Git techniques
 
@@ -74,8 +80,32 @@ sed '1d;$d' ~/.ssh/id_ed25519 | tr -d '\n'
   If the connection drops after sending, the ref is re-read to check whether the commit landed, so writes are never duplicated.
 * **Identical content makes no commit**: nothing is pushed when the tree did not change, and blobs the server already has are not resent.
 
-With `DEBUG_HEADERS=1`, responses carry `x-github2s3-stats` (connections, ls-refs, fetches, pushes, commits);
-`tests/e2e/efficiency.py` uses it to verify the table above.
+With `DEBUG_HEADERS=1`, responses carry `x-github2s3-stats` (SSH connections, ls-refs, fetches, pushes, commits, HTTP
+requests, raw HEADs), and GetObject also carries `x-github2s3-source` (`cache` / `raw` / `repo`);
+`tests/e2e/efficiency.py` uses them to verify the table above.
+
+### Transports
+
+| Operation | Default (`GIT_TRANSPORT=auto`) |
+| --- | --- |
+| Reads (ls-refs, trees, blobs) | HTTPS: anonymous for public repos, with the account's token for private ones; if refused (private, no token), SSH for the next 5 minutes |
+| Writes (push) | HTTPS (the pack is streamed) when the account has a token, otherwise SSH |
+| GetObject bodies | `raw.githubusercontent.com/<owner>/<repo>/<commit>/<key>` (with the token for private repos); on failure the Durable Object reads the blob with git |
+
+| Large blob uploads, directory size listings | GitHub REST API when the account has a token; on failure (rate limits included) git, with the API off for a minute |
+
+With a token, an account never needs SSH, so there is no SSH handshake at all. `GIT_TRANSPORT=ssh` restores SSH-only operation.
+GitHub applies secondary rate limits to content-creating REST requests (generally 80 per minute and 500 per hour), so
+only large files go through the API.
+
+### Measuring CPU
+
+With `BENCH_ENDPOINT=1`, `GET /__bench?mb=8` times the per-byte operations in the running runtime (SHA-1, base64, the
+push pack, deflate, inflate, REST tree JSON parsing, ...) in ms per MB, and estimates how large a PUT fits in
+`budget_ms` (10 by default), through git and through the REST API. The Workers clock only moves on I/O, so each
+measurement ends with a timer (1 ms resolution); with `?op=sha1` the request does a single operation, and its CPU time
+in Workers Observability is exact. Enable it for debugging only (it burns CPU on purpose), and tune
+`API_BLOB_MIN_BYTES` from the results.
 
 ## Deployment
 
@@ -84,7 +114,14 @@ First prepare an SSH key **without a passphrase** that can write to the target r
 * One repo: Repo → Settings → Deploy keys → check **Allow write access** (a GitHub deploy key can only be attached to one repo)
 * Several repos: add it to the SSH keys of a (bot) account
 
-> **Workers Paid** is recommended: SSH, SHA-1/MD5 and zlib all run in wasm. **Ed25519** keys are recommended (RSA signing is much slower in wasm).
+An account can also have a **GitHub token** (a fine-grained token with Contents read/write on the repos, or a GitHub App
+installation token): git then runs over HTTPS, and files of private repos can be downloaded from `raw.githubusercontent.com`.
+A token-only account needs no SSH key; its Secret Access Key is then the configured `secret`.
+
+> **Workers Paid** is recommended: SHA-1 (and, over SSH, encryption) still run in wasm, and MB-sized writes or multipart
+> completions exceed the Free plan's 10 ms of CPU. With a token (HTTPS), raw downloads and uncompressed blobs, small
+> objects and cache hits fit much better on the Free plan.
+> Over SSH, **Ed25519** keys are recommended (RSA signing is much slower in wasm).
 > Use one deployment method only; mixing them makes each overwrite the other's configuration.
 
 ### Option 1: Terraform (`deploy/terraform`)
@@ -112,8 +149,9 @@ terraform -chdir=deploy/terraform output endpoint
   the Terraform state**, so use a remote backend with encryption (see `versions.tf`).
 * If neither is set, Terraform does not manage `SSH_KEYS` (`keep_bindings = ["secret_text"]`); set it with
   `npx wrangler secret put SSH_KEYS --name github2s3` and later applies keep it.
-* `buckets = { "<GitHub account>" = ["repo-a", "repo-b"] }`: repositories returned by ListBuckets (SSH cannot list
+* `buckets = { "<GitHub account>" = ["repo-a", "repo-b"] }`: repositories returned by ListBuckets (git cannot list
   repositories, and GUI clients usually start from the bucket list).
+* `github_tokens = { "<GitHub account>" = "github_pat_..." }`: used with `ssh_key_files`, stored as that account's `token`.
 * Other settings go in `settings` (see the Configuration table below), e.g. `HEAD_CACHE_MS`, `MAX_OBJECT_SIZE`.
 * Requires the cloudflare provider **≥ 5.30.0**: it reads the Worker's current migration tag before each upload and does
   not resend Durable Object migrations that are already applied, so repeated `apply` runs are safe.
@@ -132,8 +170,10 @@ jq -n --rawfile k ~/.ssh/github2s3_ed25519 '{"my-github-user": $k}' | npx wrangl
 npx wrangler deploy        # creates the Durable Object and migration from wrangler.toml
 ```
 
-A `SSH_KEYS` value can also be an object: `{"key": "<private key>", "buckets": ["repo-a","repo-b"], "secret": "<an extra, shorter accepted secret>"}`.
-`buckets` is returned by ListBuckets (SSH cannot list repositories). The KV cache can be bound as `BLOB_META` in `wrangler.toml` (optional).
+A `SSH_KEYS` value can also be an object: `{"key": "<private key>", "token": "<GitHub token>", "buckets": ["repo-a","repo-b"], "secret": "<an extra, shorter accepted secret>"}`.
+At least one of `key` and `token` is required; without a `key`, a `secret` (the Secret Access Key) is required too.
+`buckets` is returned by ListBuckets (git cannot list repositories). The KV cache can be bound as `BLOB_META` in `wrangler.toml` (optional).
+The token needs Contents read/write on the repositories (this covers git over HTTPS and the REST blob and tree calls).
 
 ## Region → ref rules
 
@@ -181,6 +221,34 @@ force_path_style = true
 
 Path-style addressing (`/bucket/key`) is the default. For virtual-hosted style, set `S3_VHOST_DOMAIN` and route `*.<domain>` to the Worker.
 
+## Public buckets (anonymous reads)
+
+`PUBLIC_BUCKETS` lists buckets that can be read **without a signature**; each name maps to an `owner/repo` and a ref (like
+an AWS public-read bucket):
+
+```json
+{
+  "photos": "alice/photos",
+  "assets": "alice/site@refs/data/assets",
+  "docs":   {"repo": "alice/docs", "ref": "gh-pages", "list": true}
+}
+```
+
+```sh
+curl https://s3.example.com/photos/2024/a.jpg                       # path-style
+curl https://photos.s3.example.com/2024/a.jpg                       # with S3_VHOST_DOMAIN=s3.example.com
+curl "https://s3.example.com/photos/2024/a.jpg?versionId=<commit>"  # a historical version
+aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/2024/a.jpg .
+```
+
+* Only GetObject, HeadObject and HeadBucket are allowed; ListObjects needs `"list": true`. Writes and subresources
+  (`?acl`, ...) are always `403`.
+* The ref is a branch name or a full `refs/...`; without one, the repo's default branch.
+* A private repo can be a public bucket too: the Worker reads it with the account's SSH key or token. Without a configured
+  account, only repos that are public on GitHub can be read.
+* Signed requests are routed by access key as always; unlisted buckets answer anonymous requests with `403`.
+* Responses go through the edge cache and raw downloads as well, and `CORS_ALLOW_ORIGIN` applies (browsers can load them directly).
+
 ## Supported operations
 
 | Category | Operations |
@@ -208,9 +276,12 @@ Path-style addressing (`/bucket/key`) is the default. For virtual-hosted style, 
 * **Object size**: 50 MiB by default (`MAX_OBJECT_SIZE`). GitHub rejects files over 100 MiB, and Workers have 128 MB of memory.
 * **Metadata is not stored**: `Content-Type` is inferred from the file extension; `x-amz-meta-*`, tagging and ACLs are not supported.
 * **LastModified** is the time of the ref's latest commit, with one-second precision.
-* **ETag** is the MD5 of the content; CompleteMultipartUpload returns an `md5-N` ETag, while later HEAD requests return the MD5 of the whole content.
+* **ETag** is the blob's git oid (40 hex digits, what `git rev-parse main:path` prints), not an MD5: it costs nothing
+  to compute, and CompleteMultipartUpload returns the same ETag as later HEAD requests. Clients that check "ETag == MD5"
+  need care (S3 itself does not guarantee MD5 ETags for multipart or SSE-KMS objects). Multipart part ETags are random tags.
 * A git tree cannot hold both `a` and `a/b`, empty path segments (`a//b`), `.`, `..` or `.git`; empty "folder objects" ending in `/` are no-ops.
-* Objects not written through this service need their blob downloaded on the first List / HEAD to learn their size and MD5 (cached afterwards).
+* Objects not written through this service need their size looked up on the first List / HEAD: with raw HEAD requests
+  when there are few (≤ `RAW_HEAD_MAX`), otherwise by downloading the blobs (cached afterwards).
 * Incomplete multipart uploads do not expire automatically (abort them).
 * `UploadPartCopy`, object lock, lifecycle and similar features are not implemented (`501 NotImplemented`).
 
@@ -218,11 +289,22 @@ Path-style addressing (`/bucket/key`) is the default. For virtual-hosted style, 
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SSH_KEYS` (secret) | — | `{"account": "private key"}` |
+| `SSH_KEYS` (secret) | — | `{"account": "private key"}`, or `{"account": {"key", "token", "secret", "buckets"}}` |
+| `GIT_TRANSPORT` | `auto` | `auto`: HTTPS whenever possible (see Transports); `ssh`: SSH only; `https`: HTTPS only |
+| `GIT_HTTP_BASE` | `https://github.com` (when `SSH_HOST` is GitHub) | Smart HTTP base URL; `off` disables |
+| `RAW_BASE_URL` | `https://raw.githubusercontent.com` (likewise) | Where file contents are read; `off` disables |
+| `HTTP_REPO_TEMPLATE` | `REPO_PATH_TEMPLATE` without `.git` | `owner/repo` in HTTPS and raw URLs |
+| `RAW_HEAD_MAX` | `20` | At most this many sizes per request are read with raw HEAD requests; more come from git |
+| `PACK_COMPRESSION` | `none` | `none`: blobs are not deflated on push (saves CPU); `auto`: deflate, except already-compressed formats |
+| `PUBLIC_BUCKETS` | — | Buckets readable anonymously (see Public buckets) |
+| `GITHUB_API_BASE` | `https://api.github.com` (when `SSH_HOST` is GitHub) | REST API base (needs the account's token); `off` disables |
+| `API_BLOB_MIN_BYTES` | `1048576` | Blobs at least this large are uploaded with the REST API; `off` disables |
+| `BENCH_ENDPOINT` | — | When `1`, serves `GET /__bench` (see Measuring CPU) |
 | `SSH_HOST` / `SSH_PORT` / `SSH_USER` | `github.com` / `22` / `git` | Use `ssh.github.com` / `443` if port 22 is blocked |
 | `SSH_HOST_FINGERPRINTS` | GitHub's three published SHA256 fingerprints | Comma-separated; `*` disables verification (insecure) |
 | `SSH_POOL_SIZE` | `4` | Maximum SSH connections per repo |
 | `SSH_IDLE_SECS` | `50` | Connections idle longer than this are re-established |
+| `SSH_KEEPALIVE_SECS` | `0` | When > 0, a Durable Object alarm pings idle SSH connections this often (only while the repo had a request in the last 10 minutes), so the next request needs no new handshake; keep it below `SSH_IDLE_SECS`. Keeps the Durable Object awake |
 | `DO_LOCATION_HINT` | `enam` | Durable Object placement hint (GitHub's SSH endpoints are in eastern North America) |
 | `HEAD_CACHE_MS` | `0` | Maximum age of a ref head used for reads |
 | `TREE_CACHE_MB` / `BLOB_CACHE_MB` | `32` / `16` | Per-repo memory cache limits |
@@ -234,28 +316,32 @@ Path-style addressing (`/bucket/key`) is the default. For virtual-hosted style, 
 | `S3_VHOST_DOMAIN` | — | Enables virtual-hosted style |
 | `CORS_ALLOW_ORIGIN` | `*` | Allowed origins (comma-separated); `off` disables. Requests still need a valid signature; browser-based S3 clients need this |
 | `DEBUG_HEADERS` | — | When `1`, responses include `x-github2s3-stats` |
-| `BLOB_META` (KV binding) | — | Persistent cache of blob sizes / MD5s |
+| `BLOB_META` (KV binding) | — | Persistent cache of blob sizes |
 
 ## Development and testing
 
 ```sh
 cargo test                          # unit tests (including AWS's official SigV4 test vectors)
-tests/e2e/run.sh                    # local sshd + bare repos + wrangler dev (with the Durable Object) + boto3
+tests/e2e/run.sh                    # local sshd + a fake GitHub HTTPS side + bare repos + wrangler dev (with the Durable Object) + boto3
 E2E_AWSCLI=1 tests/e2e/run.sh       # also exercise the AWS CLI (sync / cp / rm)
 cargo run --example probe -- github.com 22 ~/.ssh/id_ed25519 owner/repo.git   # native SSH + ls-refs probe
 ```
 
-The end-to-end test creates a private `sshd` (127.0.0.1:2222), test keys and bare repos in a temporary directory, runs
-the front Worker and the Durable Object in the real workerd runtime, and covers functionality (52 checks), concurrency,
-large objects and the efficiency metrics of `efficiency.py`, finishing with `git fsck --strict` on every repo.
+The end-to-end test creates a private `sshd` (127.0.0.1:2222), test keys and bare repos in a temporary directory, plus
+`fake_github.py` (127.0.0.1:8788), a stand-in for github.com's HTTPS side: smart HTTP through `git http-backend`, and raw
+files with HEAD and Range (bob's repos are private, dave only has a token). It runs the front Worker and the Durable
+Object in the real workerd runtime, and covers functionality (91 checks, including transports, the REST API and public buckets),
+concurrency, large objects and the efficiency metrics of `efficiency.py`, finishing with `git fsck --strict` on every repo.
 
 ## Code layout
 
 ```
 src/ssh/            SSH client: KEX, AEAD ciphers, public key auth, multiplexed channels, pipelined exec
-src/git/            pkt-line, protocol v2 fetch/ls-refs, receive-pack push, streaming packfile read/write, tree editing and listing
-src/service.rs      Per-repo service: connection pool, head tracking, oid caches, write coalescing (group commit)
+src/git/            pkt-line, protocol v2 fetch/ls-refs, receive-pack push, smart HTTP, streaming packfile read/write, tree editing and listing
+src/service.rs      Per-repo service: transport choice (HTTPS / SSH), connection pool, raw URLs, head tracking, oid caches, write coalescing (group commit)
+src/github.rs       GitHub REST API: blob uploads (streamed base64), tree listings with sizes
+src/bench.rs        CPU micro-benchmarks behind GET /__bench
 src/s3/             SigV4, XML, routing and the S3 operations
-src/worker_entry.rs Front Worker (routing, edge cache) and Durable Object (SQLite multipart staging)
+src/worker_entry.rs Front Worker (routing, public buckets, edge cache, raw downloads) and Durable Object (SQLite multipart staging, keepalive alarm)
 deploy/terraform/   Terraform deployment (Worker, Durable Object, KV, domains)
 ```

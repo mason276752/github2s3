@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# End-to-end test: a private sshd serving local bare repositories, the worker
-# under `wrangler dev` (real workerd runtime), and boto3 / AWS CLI as clients.
+# End-to-end test: a private sshd serving local bare repositories, a fake
+# github.com HTTPS side for the same repositories (smart HTTP + raw files,
+# fake_github.py), the worker under `wrangler dev` (real workerd runtime),
+# and boto3 / AWS CLI as clients.
 #
 #   tests/e2e/run.sh            # needs: git, sshd, ssh-keygen, python3, node/npx, cargo + worker-build
 #   E2E_AWSCLI=1 tests/e2e/run.sh   # also exercise the AWS CLI (slow to install)
@@ -11,6 +13,7 @@ HERE="$ROOT/tests/e2e"
 WORK=${WORK:-$(mktemp -d "${TMPDIR:-/tmp}/github2s3-e2e.XXXXXX")}
 SSH_PORT=${SSH_PORT:-2222}
 HTTP_PORT=${HTTP_PORT:-8787}
+GH_PORT=${GH_PORT:-8788}
 export ENDPOINT="http://127.0.0.1:$HTTP_PORT"
 echo "work dir: $WORK"
 
@@ -18,10 +21,11 @@ killtree() { local p=$1 c; for c in $(pgrep -P "$p" 2>/dev/null); do killtree "$
 cleanup() {
   [ -f "$WORK/sshd/sshd.pid" ] && kill "$(cat "$WORK/sshd/sshd.pid")" 2>/dev/null || true
   [ -n "${WRANGLER_PID:-}" ] && killtree "$WRANGLER_PID"
+  [ -n "${GH_PID:-}" ] && kill "$GH_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-mkdir -p "$WORK"/{keys,sshd,repos/alice,repos/bob,repos/carol}
+mkdir -p "$WORK"/{keys,sshd,repos/alice,repos/bob,repos/carol,repos/dave}
 
 # --- client keys: ed25519, ecdsa, rsa (OpenSSH) and rsa (legacy PEM) -------------
 ssh-keygen -q -t ed25519 -N "" -C e2e -f "$WORK/keys/test_ed25519"
@@ -56,23 +60,34 @@ FP=$(ssh-keygen -lf "$WORK/sshd/host_ed25519.pub" | awk '{print $2}')
 
 # --- bare repositories ----------------------------------------------------------
 mkrepo() { git init -q --bare -b main "$1"; git -C "$1" config uploadpack.allowFilter true; git -C "$1" config receive.fsckObjects true; }
-mkrepo "$WORK/repos/alice/data.git"; mkrepo "$WORK/repos/bob/store.git"; mkrepo "$WORK/repos/carol/store.git"
+mkrepo "$WORK/repos/alice/data.git"; mkrepo "$WORK/repos/bob/store.git"; mkrepo "$WORK/repos/carol/store.git"; mkrepo "$WORK/repos/dave/store.git"
 git clone -q "$WORK/repos/alice/data.git" "$WORK/seed" 2>/dev/null
 ( cd "$WORK/seed" && git config user.email e2e@example.com && git config user.name e2e \
   && mkdir docs && echo hello > docs/readme.txt && printf '#!/bin/sh\necho hi\n' > run.sh && chmod +x run.sh \
   && ln -s docs/readme.txt link && git add -A && git commit -qm seed && git push -q origin main )
 
+# --- fake github.com HTTPS side: bob's repositories are private, the others
+#     public; dave only has a token (git over HTTPS for everything, no SSH key)
+python3 "$HERE/fake_github.py" "$WORK/repos" "$GH_PORT" "tok-dave=dave" "bob" > "$WORK/fake_github.log" 2>&1 &
+GH_PID=$!
+
 # --- worker configuration (what `wrangler secret put SSH_KEYS` holds in production)
-python3 - "$WORK" "$FP" "$SSH_PORT" <<'EOF'
+python3 - "$WORK" "$FP" "$SSH_PORT" "$GH_PORT" <<'EOF'
 import getpass, json, sys
-work, fp, port = sys.argv[1:4]
+work, fp, port, gh = sys.argv[1:5]
 key = lambda n: open(f"{work}/keys/{n}").read()
 single = lambda t: "".join(l for l in t.strip().splitlines() if not l.startswith("-----"))
 env = {
-    "SSH_KEYS": json.dumps({"alice": key("test_ed25519"), "bob": key("test_rsa_pem"), "carol": single(key("test_ecdsa"))}),
+    "SSH_KEYS": json.dumps({"alice": key("test_ed25519"), "bob": key("test_rsa_pem"), "carol": single(key("test_ecdsa")),
+                            "dave": {"token": "tok-dave", "secret": "dave-secret"}}),
     "SSH_HOST": "127.0.0.1", "SSH_PORT": port,
     "SSH_USER": getpass.getuser(), "SSH_HOST_FINGERPRINTS": fp,
     "REPO_PATH_TEMPLATE": f"{work}/repos/{{owner}}/{{repo}}.git", "MAX_OBJECT_SIZE": str(40 * 1024 * 1024), "DEBUG_HEADERS": "1",
+    "GIT_HTTP_BASE": f"http://127.0.0.1:{gh}", "RAW_BASE_URL": f"http://127.0.0.1:{gh}/raw",
+    "HTTP_REPO_TEMPLATE": "{owner}/{repo}", "SSH_KEEPALIVE_SECS": "20",
+    "GITHUB_API_BASE": f"http://127.0.0.1:{gh}/api", "BENCH_ENDPOINT": "1",
+    "PUBLIC_BUCKETS": json.dumps({"pub": "alice/data", "bobpub": "bob/store",
+                                  "pubx": {"repo": "alice/data", "ref": "refs/data/xxx", "list": True}}),
 }
 with open(f"{work}/dev.env", "w") as f:
     for k, v in env.items():
@@ -93,6 +108,7 @@ for _ in $(seq 1 300); do
   sleep 1
 done
 
+export GH_ENDPOINT="http://127.0.0.1:$GH_PORT"
 "$WORK/venv/bin/python" "$HERE/test_s3.py" "$WORK"
 "$WORK/venv/bin/python" "$HERE/stress.py" "$WORK" | tee "$WORK/stress.out"
 ! grep -q FAIL "$WORK/stress.out"

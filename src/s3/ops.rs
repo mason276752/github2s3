@@ -6,13 +6,12 @@ use crate::err;
 use crate::git::object::{hash_chunks, hash_object, Kind, Oid, MODE_LINK};
 use crate::git::tree::{list, Item, ListParams};
 use crate::platform::{PartInfo, Platform, UploadInfo};
-use crate::repo::BlobMeta;
+use crate::repo::{etag as blob_etag, BlobMeta};
 use crate::service::{Content, Op, Special, View, WriteReq};
 use crate::util::{
     fmt_http_date, fmt_iso8601, parse_http_date, percent_decode_utf8, random_hex, s3_url_encode,
 };
 use base64::Engine;
-use md5::{Digest, Md5};
 use std::rc::Rc;
 
 const B64URL: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,6 +20,10 @@ const B64URL: base64::engine::GeneralPurpose = base64::engine::general_purpose::
 pub const H_BLOB: &str = "x-github2s3-blob";
 pub const H_BODY: &str = "x-github2s3-body";
 pub const H_RANGE: &str = "x-github2s3-range";
+/// Blob size, when the Durable Object knows it.
+pub const H_SIZE: &str = "x-github2s3-size";
+/// URL of the blob on the raw file host.
+pub const H_RAW: &str = "x-github2s3-raw";
 
 /// Validate that an S3 key can be stored as a git path.
 fn check_key(key: &str) -> Result<(), S3Error> {
@@ -197,18 +200,18 @@ pub async fn list_objects<P: Platform>(ctx: &Ctx<'_, P>, v2: bool) -> S3Result {
     let listing = svc
         .with_trees(recursive, |t| list(t, view.root, &params))
         .await?;
-    let oids: Vec<Oid> = listing
+    let files: Vec<(Oid, &str, u32)> = listing
         .items
         .iter()
         .filter_map(|i| {
-            if let Item::Object { oid, .. } = i {
-                Some(*oid)
+            if let Item::Object { key, oid, mode } = i {
+                Some((*oid, key.as_str(), *mode))
             } else {
                 None
             }
         })
         .collect();
-    let metas = svc.metas(&oids).await?;
+    let metas = svc.metas_at(&view, &files).await?;
 
     let enc = |s: &str| {
         if url_enc {
@@ -257,12 +260,12 @@ pub async fn list_objects<P: Platform>(ctx: &Ctx<'_, P>, v2: bool) -> S3Result {
     }
     let fetch_owner = !v2 || ctx.q("fetch-owner") == Some("true");
     for item in &listing.items {
-        if let Item::Object { key, oid } = item {
+        if let Item::Object { key, oid, .. } = item {
             let m = metas[oid];
             x.open("Contents")
                 .elem("Key", &enc(key))
                 .elem("LastModified", &last_modified)
-                .elem("ETag", &m.etag())
+                .elem("ETag", &blob_etag(oid))
                 .elem("Size", &m.size.to_string())
                 .elem("StorageClass", "STANDARD");
             if fetch_owner {
@@ -281,7 +284,9 @@ pub async fn list_objects<P: Platform>(ctx: &Ctx<'_, P>, v2: bool) -> S3Result {
 
 // ------------------------------------------------------------------ objects
 
-fn parse_range(h: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
+/// A single `bytes=` range against `size`: `None` to serve the whole object
+/// (absent, malformed or multiple ranges), `Err` if unsatisfiable.
+pub fn parse_range(h: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
     let spec = h.trim().strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None; // multiple ranges: serve the whole object
@@ -337,23 +342,7 @@ pub async fn get_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str, head: bool) ->
         .await?
         .ok_or_else(S3Error::no_such_key)?;
 
-    // Body source: none (HEAD), the edge cache (metadata-only answer), or inline.
-    let mut data: Option<Rc<Vec<u8>>> = None;
-    let meta = if head {
-        svc.metas(&[entry.oid]).await?[&entry.oid]
-    } else if let (true, Some(m)) = (ctx.edge, svc.cached_meta(&entry.oid)) {
-        m
-    } else {
-        let d = svc.blob(entry.oid).await?;
-        let m = svc
-            .cached_meta(&entry.oid)
-            .unwrap_or_else(|| BlobMeta::of(&d));
-        data = Some(d);
-        m
-    };
-    let edge_body = !head && data.is_none();
-
-    let etag = meta.etag();
+    let etag = blob_etag(&entry.oid);
     let last_modified = view.time;
     let not_modified = || {
         HttpResponse::new(304)
@@ -415,10 +404,31 @@ pub async fn get_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str, head: bool) ->
             r = r.header(h, v);
         }
     }
-    if edge_body {
+
+    if !head && ctx.edge {
+        // The front worker gets the body (edge cache, raw file host, or this
+        // Durable Object) and applies Range: no blob is read here.
         r = r.header(H_BODY, "edge");
+        if let Some(m) = svc.cached_meta(&entry.oid) {
+            r = r.header(H_SIZE, m.size.to_string());
+        }
+        // The raw host may follow symbolic links; their blob is the target path.
+        if entry.mode != MODE_LINK {
+            if let Some(url) = view.commit.and_then(|c| svc.raw_url(c, key)) {
+                r = r.header(H_RAW, url);
+            }
+        }
+        return Ok(r);
     }
-    let size = meta.size;
+
+    let (size, data) = if head {
+        let files = [(entry.oid, key, entry.mode)];
+        let size = svc.metas_at(&view, &files).await?[&entry.oid].size;
+        (size, None)
+    } else {
+        let d = svc.blob(entry.oid).await?;
+        (d.len() as u64, Some(d))
+    };
     if let Some(range) = ctx.header("range").and_then(|h| parse_range(h, size)) {
         let (start, end) = range.map_err(|_| {
             S3Error::new(
@@ -449,7 +459,9 @@ pub async fn put_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
     if key.ends_with('/') {
         // "Directory marker" objects cannot exist in git; accept empty ones as no-ops.
         if body.is_empty() {
-            return Ok(HttpResponse::new(200).header("etag", BlobMeta::of(b"").etag()));
+            return Ok(
+                HttpResponse::new(200).header("etag", blob_etag(&hash_object(Kind::Blob, b"")))
+            );
         }
         return Err(S3Error::invalid(
             "keys ending in '/' can only be empty directory markers",
@@ -457,8 +469,13 @@ pub async fn put_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
     }
     check_key(key)?;
     check_size(ctx, body.len())?;
+    let svc = ctx.svc()?;
     let meta = BlobMeta::of(&body);
-    let oid = hash_object(Kind::Blob, &body);
+    // Large blobs: GitHub computes the id (no hashing or packing here).
+    let oid = match svc.upload_blob(&[&body[..]]).await {
+        Some(oid) => oid,
+        None => hash_object(Kind::Blob, &body),
+    };
     let mut req = WriteReq::new(
         vec![Op::Put {
             key: key.to_string(),
@@ -472,9 +489,9 @@ pub async fn put_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
         .header("if-none-match")
         .map(|v| v.trim() == "*")
         .unwrap_or(false);
-    let res = ctx.svc()?.write(&ctx.spec, req).await?;
+    let res = svc.write(&ctx.spec, req).await?;
     Ok(with_version(
-        HttpResponse::new(200).header("etag", meta.etag()),
+        HttpResponse::new(200).header("etag", blob_etag(&oid)),
         res.commit,
     ))
 }
@@ -538,10 +555,9 @@ pub async fn copy_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
     let oid = fixed_oid
         .or_else(|| res.resolved.first().copied())
         .ok_or_else(|| err!(Internal, "copy source not resolved"))?;
-    let meta = svc.metas(&[oid]).await?[&oid];
     let mut x = Xml::new("CopyObjectResult");
     x.elem("LastModified", &fmt_iso8601(ctx.now))
-        .elem("ETag", &meta.etag());
+        .elem("ETag", &blob_etag(&oid));
     Ok(with_version(HttpResponse::xml(200, x.finish()), res.commit))
 }
 
@@ -604,7 +620,8 @@ pub async fn delete_objects<P: Platform>(ctx: &Ctx<'_, P>) -> S3Result {
 //
 // Parts are staged in the repository's Durable Object storage. Completing an
 // upload assembles them into a single blob and commits it like a PutObject,
-// so the data is sent to GitHub exactly once.
+// so the data is sent to GitHub exactly once. Part ETags are random tags (no
+// hashing); the completed object's ETag is its blob id, like any object.
 
 fn no_such_upload() -> S3Error {
     S3Error::new(
@@ -654,15 +671,14 @@ pub async fn upload_part<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
             S3Error::invalid("Part number must be an integer between 1 and 10000, inclusive")
         })?;
     check_size(ctx, ctx.body.len())?;
-    let meta = BlobMeta::of(&ctx.body);
     let info = PartInfo {
         part,
-        size: meta.size,
-        md5: hex::encode(meta.md5),
+        size: ctx.body.len() as u64,
+        etag: random_hex(16),
         time: ctx.now,
     };
     ctx.svc()?.p.mp_put_part(&id, &info, &ctx.body).await?;
-    Ok(HttpResponse::new(200).header("etag", meta.etag()))
+    Ok(HttpResponse::new(200).header("etag", format!("\"{}\"", info.etag)))
 }
 
 pub async fn complete_multipart<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
@@ -697,12 +713,11 @@ pub async fn complete_multipart<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3R
     }
     let stored = svc.p.mp_parts(&id).await?;
     let mut total = 0u64;
-    let mut md5_concat = Vec::new();
     for (n, etag) in &requested {
         let p = stored.iter().find(|p| p.part == *n).ok_or_else(|| {
             S3Error::new(400, "InvalidPart", format!("part {n} was not uploaded"))
         })?;
-        if !etag.is_empty() && *etag != p.md5 {
+        if !etag.is_empty() && *etag != p.etag {
             return Err(S3Error::new(
                 400,
                 "InvalidPart",
@@ -710,7 +725,6 @@ pub async fn complete_multipart<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3R
             ));
         }
         total += p.size;
-        md5_concat.extend_from_slice(&hex::decode(&p.md5).unwrap_or_default());
     }
     check_size(ctx, total as usize)?;
     let mut parts = Vec::with_capacity(requested.len());
@@ -718,12 +732,12 @@ pub async fn complete_multipart<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3R
         parts.push(Rc::new(svc.p.mp_part_data(&id, *n).await?));
     }
     let content = Content::Parts(parts);
-    let (oid, meta) = {
-        let slices = content.slices();
-        (
-            hash_chunks(Kind::Blob, &slices),
-            BlobMeta::of_chunks(&slices),
-        )
+    let oid = match svc.upload_blob(&content.slices()).await {
+        Some(oid) => oid,
+        None => hash_chunks(Kind::Blob, &content.slices()),
+    };
+    let meta = BlobMeta {
+        size: content.len() as u64,
     };
     let req = WriteReq::new(
         vec![Op::Put {
@@ -737,11 +751,7 @@ pub async fn complete_multipart<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3R
     let res = svc.write(&ctx.spec, req).await?;
     svc.p.mp_delete(&id).await?;
 
-    let etag = format!(
-        "\"{}-{}\"",
-        hex::encode(Md5::digest(&md5_concat)),
-        requested.len()
-    );
+    let etag = blob_etag(&oid);
     let mut x = Xml::new("CompleteMultipartUploadResult");
     x.elem("Location", &format!("/{}/{}", ctx.bucket, key))
         .elem("Bucket", &ctx.bucket)
@@ -794,7 +804,7 @@ pub async fn list_parts<P: Platform>(ctx: &Ctx<'_, P>, key: &str) -> S3Result {
         x.open("Part")
             .elem("PartNumber", &p.part.to_string())
             .elem("LastModified", &fmt_iso8601(p.time))
-            .elem("ETag", &format!("\"{}\"", p.md5))
+            .elem("ETag", &format!("\"{}\"", p.etag))
             .elem("Size", &p.size.to_string())
             .close();
     }

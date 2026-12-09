@@ -3,28 +3,30 @@
 [English](README.md) | 繁體中文
 
 把 GitHub repository 變成 S3 相容的物件儲存。部署在 Cloudflare Workers，用 Rust 撰寫並編譯成 wasm。
-Worker 透過 **SSH**（Workers 的 TCP socket）直接和 GitHub 的 `git-upload-pack` / `git-receive-pack` 溝通，
+Worker 直接和 GitHub 的 `git-upload-pack` / `git-receive-pack` 溝通：能用 **HTTPS**（git smart HTTP）就用 HTTPS，
+否則走 **SSH**（Workers 的 TCP socket）；物件內容優先從 `raw.githubusercontent.com` 取得。
 **每一次寫入都是一個 commit**，而且只抓取請求真正需要的物件，從不下載歷史。
 
 | S3 參數 | 對應到 |
 | --- | --- |
 | Access Key ID | GitHub 帳號／組織（repo owner） |
-| Secret Access Key | 該帳號的 SSH 私鑰 |
+| Secret Access Key | 該帳號的 SSH 私鑰（只用 token 的帳號則是設定的 `secret`） |
 | Bucket | repository 名稱 |
 | Region | branch 或任意 ref（不存在時，第一次寫入會自動建立） |
 
 ```
 S3 clients ──▶ 前端 Worker（每個邊緣節點）
-                 │  ├ 依 access key + bucket 路由
-                 │  └ GetObject 的內容從邊緣快取回應（blob 以 oid 定址，永不過期）
+                 │  ├ 依 access key + bucket 路由（未簽章的 GET/HEAD：依 PUBLIC_BUCKETS）
+                 │  └ GetObject 的內容依序取自：邊緣快取 → raw.githubusercontent.com（以 commit 定址）
+                 │    → Durable Object；前兩者的內容不經過 wasm
                  ▼
                Durable Object（每個 repo 一個，放在靠近 GitHub 的 enam）
                  ├ SigV4 驗證、S3 ↔ git tree 轉換
-                 ├ SSH 連線池（常駐的 protocol v2 upload-pack channel）
-                 ├ commit / tree / blob metadata 快取（全部以 oid 為 key）
+                 ├ git smart HTTP（TLS 由 runtime 處理），或 SSH 連線池（常駐的 protocol v2 upload-pack channel）
+                 ├ commit / tree / blob 大小快取（全部以 oid 為 key）
                  ├ 每個 ref 一個寫入佇列：併發寫入合併成一個 commit
                  └ multipart 分段暫存在 SQLite storage
-                 ▼ SSH :22（curve25519、chacha20-poly1305 / AES-GCM、host key 固定為 GitHub 公佈的指紋）
+                 ▼ HTTPS，或 SSH :22（curve25519、chacha20-poly1305 / AES-GCM、host key 固定為 GitHub 公佈的指紋）
                github.com
 ```
 
@@ -54,10 +56,14 @@ sed '1d;$d' ~/.ssh/id_ed25519 | tr -d '\n'
 | 讀取時抓整個 branch 的所有 tree | 只沿著 key 的路徑抓需要的 tree（`want <tree>` + `filter tree:0` = 剛好 1 個物件），而且以 oid 快取 |
 | 寫入前先讀 ref 和 tree | 不讀：用記憶體中的 head 與 tree 直接 push；`receive-pack` 的 ref 廣告本身就是免費的最新狀態，舊了就重算一次 |
 | N 個併發寫入 = N 次 push + CAS 衝突重試 | 同一個 ref 的寫入排隊合併：**N 個寫入 → 1 個 commit、1 次 push** |
-| GET 每次從 GitHub 拉 blob | 邊緣 Cache API（依 blob oid）→ Durable Object 記憶體 → 才去 GitHub |
-| HEAD / List 需要大小與 MD5 | 寫入時就記下；以 oid 存在記憶體與（可選的）KV |
+| GET 每次從 GitHub 拉 blob | 邊緣 Cache API（依 blob oid）→ `raw.githubusercontent.com`（以 commit SHA 定址，串流給 client，不進 wasm）→ 才用 git 抓 |
+| HEAD / List 需要大小與 MD5 | ETag 就是 blob 的 git oid（git 本來就要算），只需要大小：寫入時記下，存在記憶體與（可選的）KV；不知道的少量物件用 raw 的 HEAD 取得 |
 | Multipart：parts 推到 git、完成時拉回來再推一次（3 倍流量） | parts 存在 Durable Object 的 SQLite，資料只送往 GitHub **一次** |
-| 已壓縮的內容（jpg/png/zip/mp4…）也做 deflate | 依 magic bytes / 熵判斷，直接 store，省下 wasm CPU |
+| push 時對每個 blob 做 deflate（wasm 裡最貴的一步） | 預設以 zlib stored block 送出（只複製並算 checksum），GitHub 端會自行重新打包；`PACK_COMPRESSION=auto` 恢復壓縮 |
+| SSH 的金鑰交換、簽章、每 byte 的加解密都在 wasm 裡 | 能用 HTTPS 就用（公開 repo 匿名讀取；帳號有 token 時讀寫都走 HTTPS），TLS 由 runtime 處理 |
+| 收到的 pack 再算一次 SHA-1 checksum | 傳輸層（SSH MAC / TLS）已保證完整性，略過 |
+| 大檔案寫入要算兩次 SHA-1（blob id 與 pack checksum） | 有 token 時，≥ `API_BLOB_MIN_BYTES`（預設 1 MiB）的 blob 用 REST API（`POST /git/blobs`）上傳，由 GitHub 計算 id；之後的 push 只帶 tree 與 commit。wasm 裡只剩 base64 |
+| 列出外部寫入的檔案要逐一查大小 | 有 token 時，一次 REST tree 列表（`GET /git/trees`）取得整個目錄的大小 |
 
 ### git 的原子技巧
 
@@ -73,8 +79,29 @@ sed '1d;$d' ~/.ssh/id_ed25519 | tr -d '\n'
   連線在送出後中斷時，會重新讀取 ref 確認 commit 是否已經生效，避免重複寫入。
 * **內容相同不產生 commit**：tree 沒變就不 push；伺服器已有的 blob 不重送。
 
-可設定 `DEBUG_HEADERS=1`，回應會帶 `x-github2s3-stats`（連線數、ls-refs、fetch、push、commit 次數），
-`tests/e2e/efficiency.py` 就是用它驗證上表。
+可設定 `DEBUG_HEADERS=1`，回應會帶 `x-github2s3-stats`（SSH 連線數、ls-refs、fetch、push、commit、HTTP 請求、raw HEAD 次數），
+GetObject 另外帶 `x-github2s3-source`（`cache` / `raw` / `repo`），`tests/e2e/efficiency.py` 就是用它驗證上表。
+
+### 傳輸方式
+
+| 操作 | 預設（`GIT_TRANSPORT=auto`） |
+| --- | --- |
+| 讀取（ls-refs、tree、blob） | HTTPS：公開 repo 匿名、私有 repo 用帳號的 token；被拒絕（私有且沒有 token）時改走 SSH，5 分鐘後再試 |
+| 寫入（push） | 帳號有 token 時走 HTTPS（pack 以串流送出），否則 SSH |
+| GetObject 的內容 | `raw.githubusercontent.com/<owner>/<repo>/<commit>/<key>`（私有 repo 帶 token）；失敗時改由 Durable Object 用 git 讀取 |
+
+| 大 blob 上傳、目錄大小列表 | 帳號有 token 時用 GitHub REST API；失敗（含速率限制）時退回 git，並停用 API 1 分鐘 |
+
+帳號同時設定 token 時，完全不需要 SSH，也就沒有 SSH 握手的成本。`GIT_TRANSPORT=ssh` 回到只用 SSH。
+GitHub 對建立內容的 REST 請求有次要速率限制（一般為每分鐘 80 次、每小時 500 次），所以只有大檔案走 API。
+
+### 量測 CPU
+
+設定 `BENCH_ENDPOINT=1` 後，`GET /__bench?mb=8` 會在目前的 runtime 裡量測各種逐 byte 運算（SHA-1、base64、
+push 用的 pack、deflate、inflate、REST tree JSON 解析……）每 MB 花多少毫秒，並估算一次 PUT 在 `budget_ms`（預設 10）內
+最多能處理多大的檔案（經 git 與經 REST API 兩種）。Workers 的時鐘只在 I/O 時前進，所以每次量測以 timer 結束，
+精度 1 ms；`?op=sha1` 只做一項運算，這個請求在 Workers Observability 裡的 CPU time 就是精確值。
+只在除錯時開啟（它會刻意耗用 CPU），可依結果調整 `API_BLOB_MIN_BYTES`。
 
 ## 部署
 
@@ -83,7 +110,13 @@ sed '1d;$d' ~/.ssh/id_ed25519 | tr -d '\n'
 * 單一 repo：Repo → Settings → Deploy keys → 勾選 **Allow write access**（GitHub 的 deploy key 只能綁一個 repo）
 * 多個 repo：加到某個（機器人）帳號的 SSH keys
 
-> 建議使用 **Workers Paid**：SSH、SHA-1/MD5、zlib 都在 wasm 裡執行。建議用 **Ed25519** 金鑰（RSA 簽章在 wasm 裡慢很多）。
+另外可以為帳號設定 **GitHub token**（fine-grained token 給該 repo 的 Contents 讀寫權限，或 GitHub App 的 installation token），
+讓 git 走 HTTPS、並能從 `raw.githubusercontent.com` 下載私有 repo 的檔案。只有 token 的帳號不需要 SSH key，
+這時 Secret Access Key 是另外設定的 `secret`。
+
+> 建議使用 **Workers Paid**：SHA-1 與（SSH 時的）加密仍在 wasm 裡執行，MB 級的寫入與 multipart 完成會超過 Free 方案的 10 ms CPU。
+> 使用 token（HTTPS）、讀取走 raw、blob 不壓縮之後，小檔案與快取命中的請求在 Free 方案也比較撐得住。
+> 用 SSH 時建議用 **Ed25519** 金鑰（RSA 簽章在 wasm 裡慢很多）。
 > 兩種部署方式擇一即可，不要混用，否則會互相覆蓋設定。
 
 ### 方式一：Terraform（`deploy/terraform`）
@@ -111,8 +144,9 @@ terraform -chdir=deploy/terraform output endpoint
   請使用有加密的 remote backend（`versions.tf` 有說明）。
 * 兩者都不設定時，Terraform 不管理 `SSH_KEYS`（`keep_bindings = ["secret_text"]`），
   改用 `npx wrangler secret put SSH_KEYS --name github2s3` 設定，之後的 apply 會保留它。
-* `buckets = { "<GitHub 帳號>" = ["repo-a", "repo-b"] }`：ListBuckets 要回傳的 repo（SSH 無法列出 repo，
+* `buckets = { "<GitHub 帳號>" = ["repo-a", "repo-b"] }`：ListBuckets 要回傳的 repo（git 無法列出 repo，
   而 GUI 工具通常從 bucket 清單開始）。
+* `github_tokens = { "<GitHub 帳號>" = "github_pat_..." }`：與 `ssh_key_files` 一起使用，存成該帳號的 `token`。
 * 其他設定放在 `settings`（對應下方「設定」表格），例如 `HEAD_CACHE_MS`、`MAX_OBJECT_SIZE`。
 * 需要 cloudflare provider **≥ 5.30.0**：它在每次上傳前讀取 Worker 目前的 migration tag，
   已套用的 Durable Object migration 不會重送，所以重複 `apply` 是安全的。
@@ -131,8 +165,10 @@ jq -n --rawfile k ~/.ssh/github2s3_ed25519 '{"my-github-user": $k}' | npx wrangl
 npx wrangler deploy        # 依 wrangler.toml 建立 Durable Object 與 migration
 ```
 
-`SSH_KEYS` 的值也可以是物件：`{"key": "<私鑰>", "buckets": ["repo-a","repo-b"], "secret": "<額外接受的短 secret>"}`。
-`buckets` 會出現在 ListBuckets 的結果裡（SSH 無法列出 repo）。KV 快取可在 `wrangler.toml` 綁定為 `BLOB_META`（可選）。
+`SSH_KEYS` 的值也可以是物件：`{"key": "<私鑰>", "token": "<GitHub token>", "buckets": ["repo-a","repo-b"], "secret": "<額外接受的短 secret>"}`。
+`key` 與 `token` 至少要有一個；沒有 `key` 時必須設定 `secret`（當作 Secret Access Key）。
+`buckets` 會出現在 ListBuckets 的結果裡（git 無法列出 repo）。KV 快取可在 `wrangler.toml` 綁定為 `BLOB_META`（可選）。
+token 需要該 repo 的 Contents 讀寫權限（git over HTTPS、REST 的 blob 與 tree 都包含在內）。
 
 ## Region → ref 規則
 
@@ -179,6 +215,31 @@ force_path_style = true
 
 預設使用 path-style（`/bucket/key`）。若要 virtual-hosted style，設定 `S3_VHOST_DOMAIN` 並把 `*.<domain>` 路由到 Worker。
 
+## 公開 bucket（匿名讀取）
+
+`PUBLIC_BUCKETS` 列出可以**不簽章**讀取的 bucket，每個名稱對應到一個 `owner/repo` 與 ref（就像 AWS 的 public-read bucket）：
+
+```json
+{
+  "photos": "alice/photos",
+  "assets": "alice/site@refs/data/assets",
+  "docs":   {"repo": "alice/docs", "ref": "gh-pages", "list": true}
+}
+```
+
+```sh
+curl https://s3.example.com/photos/2024/a.jpg                       # path-style
+curl https://photos.s3.example.com/2024/a.jpg                       # S3_VHOST_DOMAIN=s3.example.com 時
+curl "https://s3.example.com/photos/2024/a.jpg?versionId=<commit>"  # 歷史版本
+aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/2024/a.jpg .
+```
+
+* 只允許 GetObject、HeadObject、HeadBucket；ListObjects 需要 `"list": true`。寫入、子資源（`?acl` 等）一律 `403`。
+* ref 可以是分支名稱或完整的 `refs/...`；省略時是 repo 的預設分支。
+* 私有 repo 也可以列為公開 bucket：內容由 Worker 用該帳號的 SSH key 或 token 讀取。帳號沒有設定時，只能讀 GitHub 上的公開 repo。
+* 已簽章的請求照常依 access key 路由，不受影響；未列出的 bucket 對匿名請求回應 `403`。
+* 回應同樣經過邊緣快取與 raw 下載，`CORS_ALLOW_ORIGIN` 也適用（瀏覽器可直接載入）。
+
 ## 支援的操作
 
 | 類別 | 操作 |
@@ -205,9 +266,12 @@ force_path_style = true
 * **物件大小**：預設上限 50 MiB（`MAX_OBJECT_SIZE`）。GitHub 拒絕 >100 MiB 的檔案，Workers 記憶體只有 128 MB。
 * **Metadata 不保存**：`Content-Type` 依副檔名推測，`x-amz-meta-*`、tagging、ACL 不支援。
 * **LastModified** 是該 ref 最新 commit 的時間，精度為秒。
-* **ETag** 是內容的 MD5；multipart 完成後的回應是 `md5-N` 格式，之後 HEAD 會是整個內容的 MD5。
+* **ETag** 是 blob 的 git oid（40 個十六進位字元，例如 `git rev-parse main:path` 的結果），不是 MD5：
+  不必另外計算，而且 multipart 完成後的回應與之後的 HEAD 一致。會檢查「ETag 等於 MD5」的 client 需要注意
+  （S3 本身對 multipart、SSE-KMS 物件也不保證 ETag 是 MD5）。multipart 的 part ETag 是隨機值。
 * git 樹狀結構無法同時存在 `a` 與 `a/b`、空路徑段（`a//b`）、`.`、`..`、`.git`；以 `/` 結尾的空「資料夾物件」視為 no-op。
-* 不是經由本服務寫入的物件，第一次列表／HEAD 時需要下載 blob 才知道大小與 MD5（之後就快取了）。
+* 不是經由本服務寫入的物件，第一次列表／HEAD 時要查大小：數量少（≤ `RAW_HEAD_MAX`）時用 raw 的 HEAD，
+  否則下載 blob（之後就快取了）。
 * 未完成的 multipart upload 不會自動過期（需要 Abort）。
 * `UploadPartCopy`、物件鎖、生命週期等未實作（回傳 `501 NotImplemented`）。
 
@@ -215,11 +279,22 @@ force_path_style = true
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
-| `SSH_KEYS`（secret） | — | `{"帳號": "私鑰"}` |
+| `SSH_KEYS`（secret） | — | `{"帳號": "私鑰"}`，或 `{"帳號": {"key", "token", "secret", "buckets"}}` |
+| `GIT_TRANSPORT` | `auto` | `auto`：能用 HTTPS 就用（見「傳輸方式」）；`ssh`：只用 SSH；`https`：只用 HTTPS |
+| `GIT_HTTP_BASE` | `https://github.com`（`SSH_HOST` 是 GitHub 時） | git smart HTTP 的位址；`off` 關閉 |
+| `RAW_BASE_URL` | `https://raw.githubusercontent.com`（同上） | 讀取檔案內容的位址；`off` 關閉 |
+| `HTTP_REPO_TEMPLATE` | `REPO_PATH_TEMPLATE` 去掉 `.git` | HTTPS 與 raw 網址裡的 `owner/repo` |
+| `RAW_HEAD_MAX` | `20` | 一個請求最多用幾個 raw HEAD 查大小，超過就從 git 讀 |
+| `PACK_COMPRESSION` | `none` | `none`：push 時 blob 不壓縮（省 CPU）；`auto`：壓縮，但已壓縮的格式除外 |
+| `PUBLIC_BUCKETS` | — | 匿名可讀的 bucket（見「公開 bucket」） |
+| `GITHUB_API_BASE` | `https://api.github.com`（`SSH_HOST` 是 GitHub 時） | REST API 位址（需要帳號的 token）；`off` 關閉 |
+| `API_BLOB_MIN_BYTES` | `1048576` | 至少這麼大的 blob 用 REST API 上傳；`off` 關閉 |
+| `BENCH_ENDPOINT` | — | `1` 時提供 `GET /__bench`（見「量測 CPU」） |
 | `SSH_HOST` / `SSH_PORT` / `SSH_USER` | `github.com` / `22` / `git` | 被封鎖 22 port 時可用 `ssh.github.com` / `443` |
 | `SSH_HOST_FINGERPRINTS` | GitHub 公佈的三組 SHA256 指紋 | 逗號分隔；`*` 代表不驗證（不安全） |
 | `SSH_POOL_SIZE` | `4` | 每個 repo 的 SSH 連線數上限 |
 | `SSH_IDLE_SECS` | `50` | 閒置超過此秒數的連線會重建 |
+| `SSH_KEEPALIVE_SECS` | `0` | 大於 0 時，Durable Object 以 alarm 每隔這麼久 ping 閒置的 SSH 連線（最近 10 分鐘有請求才會繼續），避免下一個請求重新握手；應小於 `SSH_IDLE_SECS`。會讓 Durable Object 保持喚醒 |
 | `DO_LOCATION_HINT` | `enam` | Durable Object 的位置提示（GitHub 的 SSH 在北美東部） |
 | `HEAD_CACHE_MS` | `0` | 讀取時可接受的 ref head 年齡 |
 | `TREE_CACHE_MB` / `BLOB_CACHE_MB` | `32` / `16` | 每個 repo 的記憶體快取上限 |
@@ -231,28 +306,31 @@ force_path_style = true
 | `S3_VHOST_DOMAIN` | — | 啟用 virtual-hosted style |
 | `CORS_ALLOW_ORIGIN` | `*` | 允許的 origin（逗號分隔）；`off` 關閉。請求仍需有效簽章，瀏覽器版 S3 工具需要它 |
 | `DEBUG_HEADERS` | — | `1` 時回應附上 `x-github2s3-stats` |
-| `BLOB_META`（KV 綁定） | — | blob 大小／MD5 的持久快取 |
+| `BLOB_META`（KV 綁定） | — | blob 大小的持久快取 |
 
 ## 開發與測試
 
 ```sh
 cargo test                          # 單元測試（含 AWS 官方 SigV4 測試向量）
-tests/e2e/run.sh                    # 本機 sshd + bare repos + wrangler dev（含 Durable Object）+ boto3
+tests/e2e/run.sh                    # 本機 sshd + 假的 GitHub HTTPS 端 + bare repos + wrangler dev（含 Durable Object）+ boto3
 E2E_AWSCLI=1 tests/e2e/run.sh       # 另外測 AWS CLI（sync / cp / rm）
 cargo run --example probe -- github.com 22 ~/.ssh/id_ed25519 owner/repo.git   # 原生 SSH + ls-refs 探測
 ```
 
-端對端測試會在暫存目錄建立私有 `sshd`（127.0.0.1:2222）、測試金鑰與 bare repos，用真正的 workerd runtime
-執行前端 Worker 與 Durable Object，涵蓋功能（52 項）、併發與大物件，以及 `efficiency.py` 的效能指標，
-最後對每個 repo 跑 `git fsck --strict`。
+端對端測試會在暫存目錄建立私有 `sshd`（127.0.0.1:2222）、測試金鑰與 bare repos，以及模擬 github.com HTTPS 端的
+`fake_github.py`（127.0.0.1:8788；透過 `git http-backend` 提供 smart HTTP，並提供 raw 檔案、HEAD 與 Range；
+bob 的 repo 是私有的，dave 只有 token），用真正的 workerd runtime 執行前端 Worker 與 Durable Object，
+涵蓋功能（91 項，含傳輸方式、REST API 與公開 bucket）、併發與大物件，以及 `efficiency.py` 的效能指標，最後對每個 repo 跑 `git fsck --strict`。
 
 ## 程式結構
 
 ```
 src/ssh/            SSH client：KEX、AEAD 加密、公鑰驗證、多路 channel、pipelined exec
-src/git/            pkt-line、protocol v2 fetch/ls-refs、receive-pack push、串流 packfile 解析／寫入、tree 編輯與列表
-src/service.rs      每個 repo 的服務：連線池、head 追蹤、oid 快取、寫入合併（group commit）
+src/git/            pkt-line、protocol v2 fetch/ls-refs、receive-pack push、smart HTTP、串流 packfile 解析／寫入、tree 編輯與列表
+src/service.rs      每個 repo 的服務：傳輸選擇（HTTPS / SSH）、連線池、raw 位址、head 追蹤、oid 快取、寫入合併（group commit）
+src/github.rs       GitHub REST API：blob 上傳（串流 base64）、含大小的 tree 列表
+src/bench.rs        GET /__bench 的 CPU 微基準測試
 src/s3/             SigV4、XML、路由與各項 S3 操作
-src/worker_entry.rs 前端 Worker（路由、邊緣快取）與 Durable Object（SQLite multipart 暫存）
+src/worker_entry.rs 前端 Worker（路由、公開 bucket、邊緣快取、raw 下載）與 Durable Object（SQLite multipart 暫存、keepalive alarm）
 deploy/terraform/   Terraform 部署（Worker、Durable Object、KV、網域）
 ```

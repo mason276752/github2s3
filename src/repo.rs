@@ -5,7 +5,6 @@ use crate::error::Result;
 use crate::git::object::Oid;
 use crate::platform::Platform;
 use crate::ssh::{ClientConfig, Session};
-use md5::{Digest, Md5};
 use ssh_key::PrivateKey;
 
 /// Which ref a request targets.
@@ -28,46 +27,32 @@ pub async fn connect<P: Platform>(
 
 // ------------------------------------------------------------------ blob metadata
 
+/// What S3 needs to know about a blob besides its id: its size.
 #[derive(Debug, Clone, Copy)]
 pub struct BlobMeta {
     pub size: u64,
-    pub md5: [u8; 16],
 }
 
 impl BlobMeta {
     pub fn of(data: &[u8]) -> Self {
         Self {
             size: data.len() as u64,
-            md5: Md5::digest(data).into(),
         }
-    }
-    pub fn of_chunks(chunks: &[&[u8]]) -> Self {
-        let mut h = Md5::new();
-        let mut size = 0;
-        for c in chunks {
-            h.update(c);
-            size += c.len() as u64;
-        }
-        Self {
-            size,
-            md5: h.finalize().into(),
-        }
-    }
-    pub fn etag(&self) -> String {
-        format!("\"{}\"", hex::encode(self.md5))
     }
     pub fn encode(&self) -> String {
-        format!("{}:{}", self.size, hex::encode(self.md5))
+        self.size.to_string()
     }
     pub fn decode(s: &str) -> Option<Self> {
-        let (size, md5) = s.split_once(':')?;
-        let mut m = [0u8; 16];
-        hex::decode_to_slice(md5, &mut m).ok()?;
-        Some(Self {
-            size: size.parse().ok()?,
-            md5: m,
-        })
+        // Entries written by older versions are "size:md5".
+        let size = s.split(':').next()?.parse().ok()?;
+        Some(Self { size })
     }
+}
+
+/// The S3 ETag of a blob: its git object id. It is content-derived like an
+/// MD5 but already known (git needs it anyway), so no extra hash is computed.
+pub fn etag(oid: &Oid) -> String {
+    format!("\"{oid}\"")
 }
 
 fn cache_key(oid: &Oid) -> String {
@@ -80,4 +65,25 @@ pub async fn cache_meta<P: Platform>(p: &P, oid: &Oid, meta: &BlobMeta) {
 
 pub fn split_key(key: &str) -> Vec<Vec<u8>> {
     key.split('/').map(|c| c.as_bytes().to_vec()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_codec() {
+        assert_eq!(BlobMeta::decode("12").unwrap().size, 12);
+        // Older cache entries carried an MD5 as well.
+        assert_eq!(
+            BlobMeta::decode("6:b1946ac92492d2347c6235b4d2611184")
+                .unwrap()
+                .size,
+            6
+        );
+        assert!(BlobMeta::decode("x").is_none());
+        assert_eq!(BlobMeta { size: 7 }.encode(), "7");
+        let oid = crate::git::object::hash_object(crate::git::object::Kind::Blob, b"hello\n");
+        assert_eq!(etag(&oid), "\"ce013625030ba8dba906f756967f9e9ca394464a\"");
+    }
 }

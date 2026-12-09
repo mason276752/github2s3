@@ -11,6 +11,12 @@ buckets = {
   "my-github-user" = ["my-repo"]
 }
 
+# Optional GitHub tokens: git over HTTPS (no SSH crypto in wasm) and raw
+# downloads from private repositories.
+# github_tokens = {
+#   "my-github-user" = "github_pat_..."
+# }
+
 # settings = {
 #   SSH_HOST         = "github.com"
 #   SSH_PORT         = "22"
@@ -20,6 +26,7 @@ buckets = {
 #   COMMIT_NAME      = "github2s3"
 #   COMMIT_EMAIL     = "github2s3@users.noreply.github.com"
 #   CORS_ALLOW_ORIGIN = "*"        # default; "off" disables CORS
+#   PUBLIC_BUCKETS   = "{\"photos\": \"my-github-user/my-repo\"}"   # anonymous reads
 # }
 
 # Recommended: the edge blob cache only works on a custom domain.

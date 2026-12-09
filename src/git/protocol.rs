@@ -321,10 +321,13 @@ impl<I: GitIo> ReceivePack<I> {
         Ok(self.io)
     }
 
+    /// Send the ref updates and a pack of `objects`, then read the report.
+    /// `compress_blobs` deflates blobs (see `pack::write_pack`).
     pub async fn push(
         mut self,
         updates: &[RefUpdate],
         objects: &[PackObject<'_>],
+        compress_blobs: bool,
     ) -> Result<(I, PushReport)> {
         if updates.is_empty() {
             bail!(Internal, "empty push");
@@ -368,7 +371,7 @@ impl<I: GitIo> ReceivePack<I> {
             .map_err(stage("sending ref updates"))?;
         let delete_only = updates.iter().all(|u| u.new.is_zero());
         if !delete_only {
-            write_pack(&mut self.io, objects)
+            write_pack(&mut self.io, objects, compress_blobs)
                 .await
                 .map_err(stage("sending pack"))?;
         }

@@ -48,6 +48,8 @@ pub struct PackParser {
     by_offset: HashMap<u64, usize>,
     inflated_bytes: usize,
     max_bytes: usize,
+    /// Verify the trailing SHA-1 of the pack.
+    verify: bool,
 }
 
 impl Default for PackParser {
@@ -70,7 +72,16 @@ impl PackParser {
             by_offset: HashMap::new(),
             inflated_bytes: 0,
             max_bytes,
+            verify: true,
         }
+    }
+
+    /// Skip the pack checksum. The transport already guarantees integrity
+    /// (SSH MAC, TLS), and hashing every received byte costs wasm CPU.
+    /// Object ids are still computed from the content.
+    pub fn without_checksum(mut self) -> Self {
+        self.verify = false;
+        self
     }
 
     fn avail(&self) -> &[u8] {
@@ -78,7 +89,9 @@ impl PackParser {
     }
 
     fn consume(&mut self, n: usize) {
-        self.sha.update(&self.buf[self.start..self.start + n]);
+        if self.verify {
+            self.sha.update(&self.buf[self.start..self.start + n]);
+        }
         self.start += n;
         self.offset += n as u64;
     }
@@ -233,9 +246,11 @@ impl PackParser {
                         self.state = State::Trailer;
                         return Ok(());
                     }
-                    let digest = self.sha.clone().finalize();
-                    if digest.as_slice() != &self.avail()[..20] {
-                        bail!(Protocol, "pack checksum mismatch");
+                    if self.verify {
+                        let digest = self.sha.clone().finalize();
+                        if digest.as_slice() != &self.avail()[..20] {
+                            bail!(Protocol, "pack checksum mismatch");
+                        }
                     }
                     self.start += 20;
                     self.state = State::Done;
@@ -436,11 +451,18 @@ impl PackData<'_> {
     }
 }
 
-/// Already-compressed content (images, archives, video, ...) is stored
-/// without deflate: it would not shrink, and skipping it saves wasm CPU.
-fn compression_for(kind: Kind, data: &PackData<'_>) -> Compression {
+/// Trees and commits are small and always deflated. Blobs are stored
+/// without deflate (zlib "stored" blocks: a copy plus a checksum) unless
+/// `compress_blobs` is set; deflate is by far the most expensive step of a
+/// write in wasm, and GitHub repacks the repository on its side anyway.
+/// When compressing, already-compressed content (images, archives, video,
+/// ...) is still stored as-is: it would not shrink.
+fn compression_for(kind: Kind, data: &PackData<'_>, compress_blobs: bool) -> Compression {
     if kind != Kind::Blob {
         return Compression::default();
+    }
+    if !compress_blobs {
+        return Compression::none();
     }
     let slices = data.slices();
     let first: &[u8] = slices
@@ -526,8 +548,12 @@ impl<I: GitIo> PackWriter<'_, I> {
     }
 }
 
-/// Stream a packfile (non-delta, zlib compressed) to `io`.
-pub async fn write_pack<I: GitIo>(io: &mut I, objects: &[PackObject<'_>]) -> Result<()> {
+/// Stream a packfile (non-delta objects in zlib format) to `io`.
+pub async fn write_pack<I: GitIo>(
+    io: &mut I,
+    objects: &[PackObject<'_>],
+    compress_blobs: bool,
+) -> Result<()> {
     let mut w = PackWriter {
         io,
         sha: Sha1::new(),
@@ -550,7 +576,7 @@ pub async fn write_pack<I: GitIo>(io: &mut I, objects: &[PackObject<'_>]) -> Res
         hdr.push(c);
         w.put(&hdr).await?;
 
-        let level = compression_for(o.kind, &o.data);
+        let level = compression_for(o.kind, &o.data, compress_blobs);
         let mut z = Compress::new(level, true);
         for slice in o.data.slices() {
             let mut input = slice;
@@ -622,20 +648,46 @@ mod tests {
                 data: PackData::Owned(vec![]),
             },
         ];
-        let mut io = VecIo(Vec::new());
-        block_on(write_pack(&mut io, &objs)).unwrap();
-        // Feed in awkward chunk sizes to exercise the incremental parser.
-        let mut p = PackParser::default();
-        for c in io.0.chunks(7) {
-            p.feed(c).unwrap();
+        for compress in [false, true] {
+            let mut io = VecIo(Vec::new());
+            block_on(write_pack(&mut io, &objs, compress)).unwrap();
+            // Stored blobs are not smaller than their content.
+            assert_eq!(io.0.len() > big.len(), !compress);
+            // Feed in awkward chunk sizes to exercise the incremental parser.
+            for verify in [true, false] {
+                let mut p = PackParser::default();
+                if !verify {
+                    p = p.without_checksum();
+                }
+                for c in io.0.chunks(7) {
+                    p.feed(c).unwrap();
+                }
+                let store = p.finish().unwrap();
+                assert_eq!(store.objects.len(), 3);
+                assert_eq!(store.get(&hash_object(Kind::Blob, &big)).unwrap().data, big);
+                assert!(store
+                    .get(&Oid::from_hex("ce013625030ba8dba906f756967f9e9ca394464a").unwrap())
+                    .is_some());
+                assert!(store.get(&hash_object(Kind::Blob, b"")).is_some());
+            }
         }
-        let store = p.finish().unwrap();
-        assert_eq!(store.objects.len(), 3);
-        assert_eq!(store.get(&hash_object(Kind::Blob, &big)).unwrap().data, big);
-        assert!(store
-            .get(&Oid::from_hex("ce013625030ba8dba906f756967f9e9ca394464a").unwrap())
-            .is_some());
-        assert!(store.get(&hash_object(Kind::Blob, b"")).is_some());
+    }
+
+    #[test]
+    fn checksum_verification() {
+        let objs = vec![PackObject {
+            kind: Kind::Blob,
+            data: PackData::Borrowed(b"hello\n"),
+        }];
+        let mut io = VecIo(Vec::new());
+        block_on(write_pack(&mut io, &objs, false)).unwrap();
+        let n = io.0.len();
+        io.0[n - 1] ^= 1;
+        let mut p = PackParser::default();
+        assert!(p.feed(&io.0).is_err());
+        let mut p = PackParser::default().without_checksum();
+        p.feed(&io.0).unwrap();
+        assert_eq!(p.finish().unwrap().objects.len(), 1);
     }
 
     #[test]
@@ -644,16 +696,12 @@ mod tests {
             .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
             .collect();
         let text = b"hello world ".repeat(10_000);
-        assert_eq!(
-            compression_for(Kind::Blob, &PackData::Borrowed(b"\xff\xd8\xff\xe0 jpeg")).level(),
-            0
-        );
-        assert_eq!(
-            compression_for(Kind::Blob, &PackData::Borrowed(&random)).level(),
-            0
-        );
-        assert!(compression_for(Kind::Blob, &PackData::Borrowed(&text)).level() > 0);
-        assert!(compression_for(Kind::Tree, &PackData::Borrowed(&random)).level() > 0);
+        let level = |k, d: &[u8], c| compression_for(k, &PackData::Borrowed(d), c).level();
+        assert_eq!(level(Kind::Blob, b"\xff\xd8\xff\xe0 jpeg", true), 0);
+        assert_eq!(level(Kind::Blob, &random, true), 0);
+        assert!(level(Kind::Blob, &text, true) > 0);
+        assert_eq!(level(Kind::Blob, &text, false), 0);
+        assert!(level(Kind::Tree, &random, false) > 0);
     }
 
     #[test]

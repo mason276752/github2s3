@@ -17,21 +17,60 @@ pub struct UploadInfo {
 pub struct PartInfo {
     pub part: u32,
     pub size: u64,
-    pub md5: String,
+    /// The part's ETag (random; stored in the `md5` column for compatibility).
+    pub etag: String,
     pub time: i64,
+}
+
+/// Status and headers (lowercase names) of an HTTP response.
+#[derive(Clone, Debug)]
+pub struct HttpHead {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+impl HttpHead {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// One outgoing HTTP request. The body (if any) is streamed with `send`;
+/// `response` ends it and waits for the response, whose body is then read
+/// chunk by chunk.
+#[allow(async_fn_in_trait)]
+pub trait HttpExchange {
+    async fn send(&mut self, data: &[u8]) -> Result<()>;
+    async fn response(&mut self) -> Result<HttpHead>;
+    /// The next piece of the response body; `None` at its end.
+    async fn chunk(&mut self) -> Result<Option<Vec<u8>>>;
 }
 
 #[allow(async_fn_in_trait)]
 pub trait Platform {
     type Stream: AsyncRead + AsyncWrite + Unpin;
+    type Http: HttpExchange;
 
     /// Open a raw TCP connection.
     async fn connect(&self, host: &str, port: u16) -> Result<Self::Stream>;
 
+    /// Start an HTTP request. With `body`, the request body is streamed with
+    /// [`HttpExchange::send`]; without, the request has none.
+    async fn http(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: bool,
+    ) -> Result<Self::Http>;
+
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> u64;
 
-    /// Optional key/value cache for immutable data (blob sizes, MD5s).
+    /// Optional key/value cache for immutable data (blob sizes).
     async fn cache_get(&self, key: &str) -> Option<String>;
     async fn cache_put(&self, key: &str, value: String);
 

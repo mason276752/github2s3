@@ -1,5 +1,6 @@
 //! Git smart protocol client pieces.
 
+pub mod http;
 pub mod object;
 pub mod pack;
 pub mod pktline;
@@ -9,7 +10,8 @@ pub mod tree;
 use crate::error::Result;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// A bidirectional byte stream to a git service (an SSH exec channel).
+/// A bidirectional byte stream to a git service (an SSH exec channel, or
+/// smart HTTP requests, see [`http::HttpIo`]).
 #[allow(async_fn_in_trait)]
 pub trait GitIo {
     async fn read_exact(&mut self, out: &mut [u8]) -> Result<()>;
