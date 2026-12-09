@@ -5,7 +5,7 @@ TF := terraform -chdir=deploy/terraform
 
 build:
 	cargo install -q worker-build
-	worker-build --release
+	GITHUB2S3_BUILD=$$(git rev-parse --short HEAD 2>/dev/null || echo local)-$$(date -u +%Y%m%dT%H%M%S) worker-build --release
 
 test:
 	cargo test

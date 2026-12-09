@@ -31,6 +31,16 @@ variable "ssh_key_files" {
   default     = {}
 }
 
+variable "buckets" {
+  description = <<-EOT
+    GitHub account -> repositories to return from ListBuckets. SSH cannot
+    enumerate repositories, and GUI clients usually start from this list.
+    Only used together with ssh_key_files.
+  EOT
+  type        = map(list(string))
+  default     = {}
+}
+
 variable "ssh_keys_json" {
   description = <<-EOT
     Alternative to ssh_key_files for CI: the complete SSH_KEYS JSON

@@ -36,6 +36,7 @@ Secret Access Key 接受以下任一種寫法（都對應同一把 key）：
 
 * 完整 PEM 文字（含或不含結尾換行）
 * **單行形式**：PEM 去掉頭尾兩行與所有換行後的 base64 字串（最方便放進 `~/.aws/credentials`）
+* 把 PEM 直接貼進 GUI 工具的單行輸入框（換行被刪掉或變成空格）也可以
 
 ```sh
 # 產生單行形式
@@ -108,10 +109,18 @@ terraform -chdir=deploy/terraform output endpoint
   請使用有加密的 remote backend（`versions.tf` 有說明）。
 * 兩者都不設定時，Terraform 不管理 `SSH_KEYS`（`keep_bindings = ["secret_text"]`），
   改用 `npx wrangler secret put SSH_KEYS --name github2s3` 設定，之後的 apply 會保留它。
+* `buckets = { "<GitHub 帳號>" = ["repo-a", "repo-b"] }`：ListBuckets 要回傳的 repo（SSH 無法列出 repo，
+  而 GUI 工具通常從 bucket 清單開始）。
 * 其他設定放在 `settings`（對應下方「設定」表格），例如 `HEAD_CACHE_MS`、`MAX_OBJECT_SIZE`。
 * 需要 cloudflare provider **≥ 5.30.0**：它在每次上傳前讀取 Worker 目前的 migration tag，
   已套用的 Durable Object migration 不會重送，所以重複 `apply` 是安全的。
 * 邊緣的 Cache API 只在自訂網域上生效，建議設定 `custom_domain`。
+* **部署後的版本切換**：仍在處理請求的 Durable Object 會繼續執行舊版程式，閒置被回收後才換成新版
+  （實測需要數分鐘）。設定 `DEBUG_HEADERS=1` 時，`x-github2s3-stats` 的 `build=` 會顯示目前執行的版本
+  （`make build` 會把 commit 與建置時間寫進去）。
+* provider 5.30 在「只有 wasm 變更」的更新時會誤報 `Provider produced inconsistent result`（`etag`），
+  `main.tf` 把 wasm 的 SHA-256 以註解附加在主模組最後來避開，`apply` 可正常結束。
+* `terraform.tfstate` 內含私鑰，已列入 `.gitignore`；請勿提交。
 
 ### 方式二：wrangler
 
@@ -218,7 +227,7 @@ force_path_style = true
 | `MAX_FETCH_BYTES` | `max(2×MAX_OBJECT_SIZE, 96 MiB)` | 單次 fetch 解壓後的總量上限 |
 | `COMMIT_NAME` / `COMMIT_EMAIL` | `github2s3` / `github2s3@users.noreply.github.com` | |
 | `S3_VHOST_DOMAIN` | — | 啟用 virtual-hosted style |
-| `CORS_ALLOW_ORIGIN` | — | `*` 或逗號分隔的 origin |
+| `CORS_ALLOW_ORIGIN` | `*` | 允許的 origin（逗號分隔）；`off` 關閉。請求仍需有效簽章，瀏覽器版 S3 工具需要它 |
 | `DEBUG_HEADERS` | — | `1` 時回應附上 `x-github2s3-stats` |
 | `BLOB_META`（KV 綁定） | — | blob 大小／MD5 的持久快取 |
 

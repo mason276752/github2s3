@@ -91,6 +91,22 @@ pub fn secret_forms(text: &str) -> Vec<String> {
         out.push(pem.clone());
         out.push(format!("{pem}\n"));
     }
+    // A PEM pasted into a single-line input field (GUI S3 clients) loses its
+    // line breaks, or gets them turned into spaces.
+    let pem = out
+        .iter()
+        .find(|s| s.starts_with("-----BEGIN"))
+        .cloned()
+        .unwrap_or_default();
+    let lines: Vec<&str> = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() > 2 {
+        out.push(lines.concat());
+        out.push(lines.join(" "));
+    }
     let mut seen = std::collections::HashSet::new();
     out.retain(|s| !s.is_empty() && seen.insert(s.clone()));
     out
@@ -173,6 +189,12 @@ YbHc35G7+cHoFgvsLDs7AAAADnRlc3RAZ2l0aHViMnMzAQIDBAUGBw==
         assert!(forms.contains(&ED25519.to_string()));
         // The single-line form reconstructs the canonical PEM as well.
         assert!(secret_forms(&one).contains(&ED25519.to_string()));
+        // PEM pasted into a one-line field: line breaks removed or turned into spaces.
+        let lines: Vec<&str> = ED25519.trim().lines().collect();
+        for pasted in [lines.concat(), lines.join(" ")] {
+            assert!(forms.contains(&pasted));
+            assert!(secret_forms(&one).contains(&pasted));
+        }
         assert_eq!(auth_algorithm(&k1), "ssh-ed25519");
         // Signatures verify against the public key.
         let blob = sign(&k1, b"data").unwrap();

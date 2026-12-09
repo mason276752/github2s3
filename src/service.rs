@@ -356,7 +356,8 @@ impl<P: Platform> RepoService<P> {
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
         format!(
-            "connects={} ls-refs={} fetches={} fetched-objects={} pushes={} commits={} writes={}",
+            "build={} connects={} ls-refs={} fetches={} fetched-objects={} pushes={} commits={} writes={}",
+            option_env!("GITHUB2S3_BUILD").unwrap_or("dev"),
             s.connects.get(),
             s.ls_refs.get(),
             s.fetches.get(),

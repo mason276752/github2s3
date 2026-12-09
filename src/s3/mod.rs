@@ -253,7 +253,7 @@ fn cors_headers(cfg: &Config, req: &HttpRequest, r: &mut HttpResponse) {
             .push(("access-control-allow-origin".into(), allow));
         r.headers.push((
             "access-control-expose-headers".into(),
-            "ETag, x-amz-version-id, x-amz-request-id, Content-Length, Content-Range".into(),
+            "ETag, Last-Modified, Content-Type, Content-Length, Content-Range, Accept-Ranges, x-amz-version-id, x-amz-request-id, x-amz-bucket-region".into(),
         ));
     }
 }

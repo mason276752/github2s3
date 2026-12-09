@@ -149,7 +149,13 @@ impl Config {
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            cors_origin: get("CORS_ALLOW_ORIGIN"),
+            // Browser-based S3 clients need CORS. Requests still need a valid
+            // signature, so allowing any origin is the default; "off" disables it.
+            cors_origin: match get("CORS_ALLOW_ORIGIN") {
+                Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") => None,
+                Some(v) => Some(v),
+                None => Some("*".to_string()),
+            },
             head_cache_ms: num("HEAD_CACHE_MS", 0)? as u64,
             ssh_pool_size: num("SSH_POOL_SIZE", 4)?.max(1),
             ssh_idle_secs: num("SSH_IDLE_SECS", 50)? as u64,

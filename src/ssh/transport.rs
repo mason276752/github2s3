@@ -7,6 +7,10 @@ use crate::util::fill_random;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_PACKET: usize = 512 * 1024;
+/// Largest single write handed to the socket. Cloudflare's production TCP
+/// path dropped connections on single writes of ~128 KiB; small writes are
+/// also what OpenSSH does.
+const MAX_WRITE: usize = 16 * 1024;
 
 pub struct Transport<S> {
     stream: S,
@@ -17,6 +21,8 @@ pub struct Transport<S> {
     pub send_seq: u32,
     pub recv_seq: u32,
     wbuf: Vec<u8>,
+    sent: u64,
+    received: u64,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
@@ -30,6 +36,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
             send_seq: 0,
             recv_seq: 0,
             wbuf: Vec::new(),
+            sent: 0,
+            received: 0,
         }
     }
 
@@ -47,7 +55,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
         }
         let mut tmp = vec![0u8; 64 * 1024];
         while self.available() < need {
-            let n = self.stream.read(&mut tmp).await?;
+            let n = self.stream.read(&mut tmp).await.map_err(|e| {
+                crate::err!(
+                    Io,
+                    "{e} (reading; sent {} / received {} bytes)",
+                    self.sent,
+                    self.received
+                )
+            })?;
+            self.received += n as u64;
             if n == 0 {
                 bail!(Io, "connection closed by remote host");
             }
@@ -76,10 +92,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
         }
     }
 
-    pub async fn write_raw(&mut self, data: &[u8]) -> Result<()> {
-        self.stream.write_all(data).await?;
+    async fn write_chunked(&mut self, data: &[u8]) -> Result<()> {
+        for chunk in data.chunks(MAX_WRITE) {
+            self.stream.write_all(chunk).await.map_err(|e| {
+                crate::err!(
+                    Io,
+                    "{e} (writing; sent {} / received {} bytes)",
+                    self.sent,
+                    self.received
+                )
+            })?;
+            self.sent += chunk.len() as u64;
+        }
         self.stream.flush().await?;
         Ok(())
+    }
+
+    pub async fn write_raw(&mut self, data: &[u8]) -> Result<()> {
+        self.write_chunked(data).await
     }
 
     /// Encrypt one packet and append it to the pending write buffer.
@@ -111,8 +141,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
     pub async fn flush(&mut self) -> Result<()> {
         if !self.wbuf.is_empty() {
             let buf = std::mem::take(&mut self.wbuf);
-            self.stream.write_all(&buf).await?;
-            self.stream.flush().await?;
+            self.write_chunked(&buf).await?;
             self.wbuf = buf;
             self.wbuf.clear();
         }

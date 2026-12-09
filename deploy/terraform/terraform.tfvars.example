@@ -6,6 +6,11 @@ ssh_key_files = {
   "my-github-user" = "~/.ssh/github2s3_ed25519"
 }
 
+# Repositories listed by ListBuckets (GUI clients start from this list).
+buckets = {
+  "my-github-user" = ["my-repo"]
+}
+
 # settings = {
 #   SSH_HOST         = "github.com"
 #   SSH_PORT         = "22"
@@ -14,6 +19,7 @@ ssh_key_files = {
 #   MAX_OBJECT_SIZE  = "52428800"
 #   COMMIT_NAME      = "github2s3"
 #   COMMIT_EMAIL     = "github2s3@users.noreply.github.com"
+#   CORS_ALLOW_ORIGIN = "*"        # default; "off" disables CORS
 # }
 
 # Recommended: the edge blob cache only works on a custom domain.

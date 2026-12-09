@@ -3,7 +3,10 @@ locals {
 
   ssh_keys_json = var.ssh_keys_json != null ? var.ssh_keys_json : (
     length(var.ssh_key_files) > 0
-    ? jsonencode({ for account, path in var.ssh_key_files : account => file(pathexpand(path)) })
+    ? jsonencode({ for account, path in var.ssh_key_files : account => {
+      key     = file(pathexpand(path))
+      buckets = lookup(var.buckets, account, [])
+    } })
     : null
   )
 
@@ -35,9 +38,12 @@ resource "cloudflare_workers_script" "this" {
   compatibility_date = var.compatibility_date
 
   # worker-build emits an ES module that imports its wasm as "./index_bg.wasm".
-  main_module    = "index.js"
-  content_file   = "${local.build_dir}/index.js"
-  content_sha256 = filesha256("${local.build_dir}/index.js")
+  # The wasm hash is appended to the main module as a comment: provider 5.30
+  # only expects `etag` to change when the main module changes, so an update
+  # touching only the wasm would otherwise fail with "inconsistent result".
+  main_module = "index.js"
+  # sensitive() only keeps the 30 KB bundle out of plan output.
+  content = sensitive("${file("${local.build_dir}/index.js")}\n// index_bg.wasm sha256: ${filesha256("${local.build_dir}/index_bg.wasm")}\n")
   files = {
     "index_bg.wasm" = {
       content_file = "${local.build_dir}/index_bg.wasm"

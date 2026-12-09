@@ -357,13 +357,49 @@ impl<I: GitIo> ReceivePack<I> {
             req.extend(pkt(&line));
         }
         req.extend_from_slice(FLUSH);
-        self.io.write_all(&req).await?;
+        let stage = |what: &'static str| {
+            move |e: crate::error::Error| {
+                crate::error::Error::new(e.kind, format!("{} [push: {what}]", e.msg))
+            }
+        };
+        self.io
+            .write_all(&req)
+            .await
+            .map_err(stage("sending ref updates"))?;
         let delete_only = updates.iter().all(|u| u.new.is_zero());
         if !delete_only {
-            write_pack(&mut self.io, objects).await?;
+            write_pack(&mut self.io, objects)
+                .await
+                .map_err(stage("sending pack"))?;
         }
 
         // Collect the report (possibly wrapped in sideband channel 1).
+        let report_lines = self
+            .read_report(sideband)
+            .await
+            .map_err(stage("reading report"))?;
+        let mut report = PushReport {
+            unpack_error: None,
+            refs: HashMap::new(),
+        };
+        for l in report_lines {
+            if let Some(r) = l.strip_prefix("unpack ") {
+                if r != "ok" {
+                    report.unpack_error = Some(r.to_string());
+                }
+            } else if let Some(r) = l.strip_prefix("ok ") {
+                report.refs.insert(r.to_string(), None);
+            } else if let Some(r) = l.strip_prefix("ng ") {
+                let (name, reason) = r.split_once(' ').unwrap_or((r, "rejected"));
+                report
+                    .refs
+                    .insert(name.to_string(), Some(reason.to_string()));
+            }
+        }
+        Ok((self.io, report))
+    }
+
+    async fn read_report(&mut self, sideband: bool) -> Result<Vec<String>> {
         let mut report_lines: Vec<String> = Vec::new();
         if sideband {
             let mut inner: Vec<u8> = Vec::new();
@@ -405,24 +441,6 @@ impl<I: GitIo> ReceivePack<I> {
                 }
             }
         }
-        let mut report = PushReport {
-            unpack_error: None,
-            refs: HashMap::new(),
-        };
-        for l in report_lines {
-            if let Some(r) = l.strip_prefix("unpack ") {
-                if r != "ok" {
-                    report.unpack_error = Some(r.to_string());
-                }
-            } else if let Some(r) = l.strip_prefix("ok ") {
-                report.refs.insert(r.to_string(), None);
-            } else if let Some(r) = l.strip_prefix("ng ") {
-                let (name, reason) = r.split_once(' ').unwrap_or((r, "rejected"));
-                report
-                    .refs
-                    .insert(name.to_string(), Some(reason.to_string()));
-            }
-        }
-        Ok((self.io, report))
+        Ok(report_lines)
     }
 }

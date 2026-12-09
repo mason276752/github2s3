@@ -9,3 +9,9 @@ deploy/terraform/*.tfstate
 deploy/terraform/*.tfstate.*
 deploy/terraform/terraform.tfvars
 deploy/terraform/*.tfplan
+# Private keys
+*.key
+*.key.pub
+# Credentials
+.token
+*.tfstate

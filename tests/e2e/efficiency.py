@@ -15,7 +15,7 @@ REPO = f"{SP}/repos/alice/data.git"
 
 def stats(resp):
     raw = resp["ResponseMetadata"]["HTTPHeaders"]["x-github2s3-stats"]
-    return {k: int(v) for k, v in (kv.split("=") for kv in raw.split())}
+    return {k: int(v) for k, v in (kv.split("=") for kv in raw.split()) if k != "build"}
 
 def delta(a, b):
     return {k: b[k] - a[k] for k in a}
