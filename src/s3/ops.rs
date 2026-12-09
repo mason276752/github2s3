@@ -65,6 +65,38 @@ fn check_size<P: Platform>(ctx: &Ctx<'_, P>, size: usize) -> Result<(), S3Error>
     Ok(())
 }
 
+/// Content-Type from the key's extension. Text types say `charset=utf-8`:
+/// without it browsers decode text with a legacy charset, which garbles
+/// anything outside ASCII (repositories hold UTF-8 text almost always).
+fn content_type_of(key: &str) -> String {
+    let m = mime_guess::from_path(key).first_or_octet_stream();
+    let essence = m.essence_str();
+    let sub = m.subtype().as_str();
+    let text = m.type_() == mime_guess::mime::TEXT
+        || m.suffix().is_some_and(|s| s == "xml" || s == "json")
+        || (m.type_() == mime_guess::mime::APPLICATION
+            && matches!(
+                sub,
+                "json"
+                    | "javascript"
+                    | "ecmascript"
+                    | "xml"
+                    | "x-sh"
+                    | "x-csh"
+                    | "x-yaml"
+                    | "yaml"
+                    | "toml"
+                    | "x-httpd-php"
+                    | "sql"
+                    | "graphql"
+            ));
+    if text {
+        format!("{essence}; charset=utf-8")
+    } else {
+        essence.to_string()
+    }
+}
+
 fn etag_matches(header: &str, etag: &str) -> bool {
     let bare = etag.trim_matches('"');
     header
@@ -377,12 +409,9 @@ pub async fn get_object<P: Platform>(ctx: &Ctx<'_, P>, key: &str, head: bool) ->
     }
 
     let content_type = if entry.mode == MODE_LINK {
-        "text/plain".to_string()
+        "text/plain; charset=utf-8".to_string()
     } else {
-        mime_guess::from_path(key)
-            .first_or_octet_stream()
-            .essence_str()
-            .to_string()
+        content_type_of(key)
     };
     let mut r = HttpResponse::new(200)
         .header("etag", etag)
@@ -837,4 +866,21 @@ pub async fn list_multipart_uploads<P: Platform>(ctx: &Ctx<'_, P>) -> S3Result {
             .close();
     }
     Ok(HttpResponse::xml(200, x.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_types() {
+        assert_eq!(content_type_of("README.md"), "text/markdown; charset=utf-8");
+        assert_eq!(content_type_of("a/b.txt"), "text/plain; charset=utf-8");
+        assert_eq!(content_type_of("x.json"), "application/json; charset=utf-8");
+        assert_eq!(content_type_of("i.svg"), "image/svg+xml; charset=utf-8");
+        assert_eq!(content_type_of("run.sh"), "application/x-sh; charset=utf-8");
+        assert_eq!(content_type_of("p.png"), "image/png");
+        assert_eq!(content_type_of("f.bin"), "application/octet-stream");
+        assert_eq!(content_type_of("noext"), "application/octet-stream");
+    }
 }

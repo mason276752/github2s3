@@ -52,7 +52,7 @@ check("list seeded repo", set(keys) == {"docs/readme.txt", "link", "run.sh"}, ke
 check("sizes from git", keys["docs/readme.txt"]["Size"] == 6 and keys["run.sh"]["Size"] == 18, keys)
 check("etag is the blob id", keys["docs/readme.txt"]["ETag"] == '"%s"' % blob_id(data_repo, "main:docs/readme.txt"))
 o = alice.get_object(Bucket="data", Key="docs/readme.txt")
-check("get seeded object", o["Body"].read() == b"hello\n" and o["ContentType"] == "text/plain", o["ContentType"])
+check("get seeded object", o["Body"].read() == b"hello\n" and o["ContentType"] == "text/plain; charset=utf-8", o["ContentType"])
 check("version id is commit", o["VersionId"] == git(data_repo, "rev-parse", "main"))
 
 # --- secret forms: single-line body and PEM with trailing newline ------------
