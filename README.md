@@ -168,8 +168,9 @@ terraform -chdir=deploy/terraform output endpoint
 * Accounts and public buckets are not part of Terraform: add them in the admin panel after the first deploy, so no
   private key or token ends up in the Terraform state.
 * `admin_setup_token` becomes the `ADMIN_SETUP_TOKEN` secret (see [First use](#admin-panel)). Without it, an
-  `ADMIN_SETUP_TOKEN` set with `npx wrangler secret put` is kept across applies (`keep_bindings = ["secret_text"]`);
-  with it, other secrets are removed, such as the `SSH_KEYS` of older versions (no longer read).
+  `ADMIN_SETUP_TOKEN` set with `npx wrangler secret put` is kept across applies (`keep_bindings = ["secret_text"]`).
+* Upgrading from a version that used `SSH_KEYS`: it is no longer read, but Terraform leaves the secret on the Worker,
+  private keys included. Delete it with `npx wrangler secret delete SSH_KEYS --name github2s3`.
 * Other settings go in `settings` (see the Configuration table below), e.g. `HEAD_CACHE_MS`, `MAX_OBJECT_SIZE`.
 * Requires the cloudflare provider **≥ 5.30.0**: it reads the Worker's current migration tag before each upload and does
   not resend Durable Object migrations that are already applied, so repeated `apply` runs are safe.

@@ -158,8 +158,9 @@ terraform -chdir=deploy/terraform output endpoint
 
 * 帳號與公開 bucket 不在 Terraform 裡：第一次部署後到管理後台新增，私鑰與 token 不會進入 Terraform state。
 * `admin_setup_token` 會成為 `ADMIN_SETUP_TOKEN` secret（見[第一次使用](#管理後台)）。沒有設定它時，
-  用 `npx wrangler secret put` 設定的 `ADMIN_SETUP_TOKEN` 在 apply 後會保留（`keep_bindings = ["secret_text"]`）；
-  有設定時，其他 secret 會被移除，例如舊版的 `SSH_KEYS`（已不再讀取）。
+  用 `npx wrangler secret put` 設定的 `ADMIN_SETUP_TOKEN` 在 apply 後會保留（`keep_bindings = ["secret_text"]`）。
+* 從使用 `SSH_KEYS` 的舊版升級：它已不再被讀取，但 Terraform 不會把這個 secret 從 Worker 上移除，裡面仍有私鑰。
+  請用 `npx wrangler secret delete SSH_KEYS --name github2s3` 刪除。
 * 其他設定放在 `settings`（對應下方「設定」表格），例如 `HEAD_CACHE_MS`、`MAX_OBJECT_SIZE`。
 * 需要 cloudflare provider **≥ 5.30.0**：它在每次上傳前讀取 Worker 目前的 migration tag，
   已套用的 Durable Object migration 不會重送，所以重複 `apply` 是安全的。

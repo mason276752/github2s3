@@ -45,8 +45,8 @@ resource "cloudflare_workers_script" "this" {
 
   bindings = local.bindings
   # Without admin_setup_token, an ADMIN_SETUP_TOKEN set with `wrangler secret
-  # put` is kept across uploads; with it, other secrets (such as an SSH_KEYS
-  # left by older versions, no longer read) are removed.
+  # put` is kept across uploads. (An SSH_KEYS secret left by older versions is
+  # not removed by Terraform; delete it with `wrangler secret delete`.)
   keep_bindings = var.admin_setup_token == null ? ["secret_text"] : null
 
   # Same migration as wrangler.toml. The provider reads the Worker's current
