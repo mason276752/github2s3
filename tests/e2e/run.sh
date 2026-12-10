@@ -71,18 +71,12 @@ git clone -q "$WORK/repos/alice/data.git" "$WORK/seed" 2>/dev/null
 python3 "$HERE/fake_github.py" "$WORK/repos" "$GH_PORT" "tok-dave=dave" "bob" > "$WORK/fake_github.log" 2>&1 &
 GH_PID=$!
 
-# --- worker configuration (what `wrangler secret put SSH_KEYS` holds in production)
+# --- worker settings (accounts and public buckets are set through the admin API: configure.py)
 python3 - "$WORK" "$FP" "$SSH_PORT" "$GH_PORT" <<'EOF'
 import getpass, json, sys
 work, fp, port, gh = sys.argv[1:5]
-key = lambda n: open(f"{work}/keys/{n}").read()
-single = lambda t: "".join(l for l in t.strip().splitlines() if not l.startswith("-----"))
 env = {
-    # RESTRICT_BUCKETS: each account may only use its "buckets" (alice/other exists but is not listed)
-    "SSH_KEYS": json.dumps({"alice": {"key": key("test_ed25519"), "buckets": ["data", "nope"]},
-                            "bob": {"key": key("test_rsa_pem"), "buckets": ["store"]},
-                            "carol": {"key": single(key("test_ecdsa")), "buckets": ["store"]},
-                            "dave": {"token": "tok-dave", "secret": "dave-secret", "buckets": ["store"]}}),
+    # RESTRICT_BUCKETS: each account may only use its buckets (alice/other exists but is not listed)
     "RESTRICT_BUCKETS": "1",
     "SSH_HOST": "127.0.0.1", "SSH_PORT": port,
     "SSH_USER": getpass.getuser(), "SSH_HOST_FINGERPRINTS": fp,
@@ -90,9 +84,7 @@ env = {
     "GIT_HTTP_BASE": f"http://127.0.0.1:{gh}", "RAW_BASE_URL": f"http://127.0.0.1:{gh}/raw",
     "HTTP_REPO_TEMPLATE": "{owner}/{repo}", "SSH_KEEPALIVE_SECS": "20",
     "GITHUB_API_BASE": f"http://127.0.0.1:{gh}/api", "BENCH_ENDPOINT": "1",
-    "PUBLIC_BUCKETS": json.dumps({"pub": "alice/data", "bobpub": "bob/store",
-                                  "pubx": {"repo": "alice/data", "ref": "refs/data/xxx", "list": True}}),
-    # The admin panel (test_admin.py): setup needs this token; Workers reload its configuration every second.
+    # The admin panel: setup needs this token; Workers reload its configuration every second.
     "ADMIN_SETUP_TOKEN": "e2e-setup", "ADMIN_CONFIG_TTL_SECS": "1",
 }
 with open(f"{work}/dev.env", "w") as f:
@@ -115,6 +107,7 @@ for _ in $(seq 1 300); do
 done
 
 export GH_ENDPOINT="http://127.0.0.1:$GH_PORT"
+"$WORK/venv/bin/python" "$HERE/configure.py" "$WORK"
 "$WORK/venv/bin/python" "$HERE/test_s3.py" "$WORK"
 "$WORK/venv/bin/python" "$HERE/stress.py" "$WORK" | tee "$WORK/stress.out"
 ! grep -q FAIL "$WORK/stress.out"

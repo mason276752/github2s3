@@ -1,24 +1,11 @@
 locals {
   build_dir = coalesce(var.build_dir, abspath("${path.module}/../../build"))
 
-  ssh_keys_json = var.ssh_keys_json != null ? var.ssh_keys_json : (
-    length(var.ssh_key_files) > 0
-    ? jsonencode({ for account, path in var.ssh_key_files : account => {
-      key     = file(pathexpand(path))
-      buckets = lookup(var.buckets, account, [])
-      token   = lookup(var.github_tokens, account, null)
-    } })
-    : null
-  )
-
   # All binding objects share one shape so they can be concatenated.
   binding = { type = null, name = null, text = null, class_name = null, namespace_id = null }
 
   bindings = concat(
     [for k, v in var.settings : merge(local.binding, { type = "plain_text", name = k, text = v })],
-    local.ssh_keys_json == null ? [] : [
-      merge(local.binding, { type = "secret_text", name = "SSH_KEYS", text = local.ssh_keys_json })
-    ],
     var.admin_setup_token == null ? [] : [
       merge(local.binding, { type = "secret_text", name = "ADMIN_SETUP_TOKEN", text = var.admin_setup_token })
     ],
@@ -57,8 +44,10 @@ resource "cloudflare_workers_script" "this" {
   }
 
   bindings = local.bindings
-  # When SSH_KEYS is managed with `wrangler secret put`, keep it across uploads.
-  keep_bindings = local.ssh_keys_json == null ? ["secret_text"] : null
+  # Without admin_setup_token, an ADMIN_SETUP_TOKEN set with `wrangler secret
+  # put` is kept across uploads; with it, other secrets (such as an SSH_KEYS
+  # left by older versions, no longer read) are removed.
+  keep_bindings = var.admin_setup_token == null ? ["secret_text"] : null
 
   # Same migration as wrangler.toml. The provider reads the Worker's current
   # migration tag and only sends migrations that are not applied yet.

@@ -14,9 +14,3 @@ output "script_name" {
 output "kv_namespace_id" {
   value = var.enable_kv_cache ? cloudflare_workers_kv_namespace.blob_meta[0].id : null
 }
-
-output "accounts" {
-  description = "Access Key IDs configured through Terraform."
-  value       = local.ssh_keys_json == null ? [] : sort(keys(jsondecode(local.ssh_keys_json)))
-  sensitive   = true
-}

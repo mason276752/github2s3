@@ -302,6 +302,11 @@ form.busy {
   border-color: var(--muted);
 }
 
+a.btn {
+  display: inline-block;
+  text-decoration: none;
+}
+
 .btn.primary {
   background: var(--accent);
   border-color: var(--accent);
@@ -395,10 +400,6 @@ form.busy {
   padding: 10px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
-}
-
-.table tr.env td {
-  background: var(--chip);
 }
 
 .table td.actions {
@@ -496,6 +497,24 @@ form.busy {
 .secret-field {
   display: grid;
   gap: 6px;
+}
+
+.bucket-list {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.bucket-row {
+  display: grid;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+input[readonly] {
+  background: var(--chip);
 }
 
 .keyinfo .pubkey {

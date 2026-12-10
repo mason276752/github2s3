@@ -10,13 +10,13 @@ Worker 直接和 GitHub 的 `git-upload-pack` / `git-receive-pack` 溝通：能�
 | S3 參數 | 對應到 |
 | --- | --- |
 | Access Key ID | GitHub 帳號／組織（repo owner） |
-| Secret Access Key | 該帳號的 SSH 私鑰（只用 token 的帳號則是設定的 `secret`） |
+| Secret Access Key | 帳號的 Secret Access Key，或它使用的 SSH 私鑰（帳號私鑰，或 bucket 的 deploy key） |
 | Bucket | repository 名稱 |
 | Region | branch 或任意 ref（不存在時，第一次寫入會自動建立） |
 
 ```
 S3 clients ──▶ 前端 Worker（每個邊緣節點）
-                 │  ├ 依 access key + bucket 路由（未簽章的 GET/HEAD：依 PUBLIC_BUCKETS）
+                 │  ├ 依 access key + bucket 路由（未簽章的 GET/HEAD：依公開 bucket）
                  │  └ GetObject 的內容依序取自：邊緣快取 → raw.githubusercontent.com（以 commit 定址）
                  │    → Durable Object；前兩者的內容不經過 wasm
                  ▼
@@ -34,16 +34,19 @@ S3 clients ──▶ 前端 Worker（每個邊緣節點）
 
 * 有簽章的請求由**前端 Worker 先驗證簽章**（只是幾次 HMAC），不明帳號、錯誤簽章、過期的請求在邊緣就被拒絕，
   不會建立 Durable Object，也不會解析私鑰；Durable Object 內會再驗一次，並檢查 body。
-* 預設情況下，帳號 key（或 token）在 GitHub 上能存取的 `<帳號>/<repo>` 都能當 bucket，`buckets` 只是 ListBuckets 的顯示清單。
-  設定 `RESTRICT_BUCKETS=1` 後，`buckets` 變成允許清單，其他 repo 回 `403 AccessDenied`。
+* 預設情況下，帳號 key（或 token）在 GitHub 上能存取的 `<帳號>/<repo>` 都能當 bucket，帳號的 Buckets 只是 ListBuckets 的顯示清單。
+  設定 `RESTRICT_BUCKETS=1` 後，它變成允許清單，其他 repo 回 `403 AccessDenied`。
+* bucket 的 deploy key 只能簽這個 bucket 的請求（以及 ListBuckets），不會打開同帳號的其他 bucket。
 * 最根本的限制在 GitHub 端：用只綁一個 repo 的 deploy key，或只選需要 repo 的 fine-grained PAT。
-* 匿名請求只能讀 `PUBLIC_BUCKETS` 列出的 bucket（不受 `RESTRICT_BUCKETS` 影響）。
+* 匿名請求只能讀[管理後台](#管理後台)設定的公開 bucket（不受 `RESTRICT_BUCKETS` 影響）。
 
 ## 一個必須知道的設計重點
 
 AWS SigV4 **從不在網路上傳送 Secret Access Key**，client 只送出用它算出來的 HMAC 簽章。
 因此 Worker 必須事先持有每個帳號的私鑰，才能（1）驗證簽章、（2）用它 SSH 到 GitHub。
-私鑰以加密的 Worker secret `SSH_KEYS` 保存；client 端把**同一把私鑰**當作 Secret Access Key。
+私鑰在[管理後台](#管理後台)輸入，存在它的 Durable Object 儲存空間；client 端把**同一把私鑰**當作 Secret Access Key：
+帳號私鑰可用於該帳號所有 bucket，bucket 的 deploy key 只能用於那個 bucket。
+帳號也可以另外設定 Secret Access Key（只有 token 的帳號必須設定）。
 
 Secret Access Key 接受以下任一種寫法（都對應同一把 key）：
 
@@ -114,16 +117,18 @@ push 用的 pack、deflate、inflate、REST tree JSON 解析……）每 MB 花�
 
 ## 部署
 
-先準備一把**沒有密碼**的 SSH key，並給它目標 repo 的寫入權限：
+先部署 Worker，再到[管理後台](#管理後台)新增帳號。使用 SSH 時，準備**沒有密碼**、可寫入目標 repo 的 key：
 
-* 單一 repo：Repo → Settings → Deploy keys → 勾選 **Allow write access**（GitHub 的 deploy key 只能綁一個 repo）
-* 多個 repo：加到某個（機器人）帳號的 SSH keys
+* 每個 repo 各一把：Repo → Settings → Deploy keys → 勾選 **Allow write access**。GitHub 的 deploy key 只能綁一個 repo，
+  所以後台裡每個 bucket 都可以有自己的 deploy key。後台也能直接**產生**：Worker 產生 Ed25519 金鑰並保存私鑰，
+  只顯示公鑰讓你複製到 GitHub。
+* 多個 repo 共用一把：加到某個（機器人）帳號的 SSH keys，並在後台設為帳號的 SSH 私鑰。
 
 另外可以為帳號設定 **GitHub personal access token**，讓 git 走 HTTPS、並能從 `raw.githubusercontent.com`
 下載私有 repo 的檔案。建議用 **fine-grained PAT**：只選需要的 repo，Repository permissions 給 **Contents: Read and write**
 （涵蓋 git over HTTPS、raw 下載，以及 REST 的 blob 與 tree）。classic PAT 也可以（scope `repo`，只有公開 repo 時 `public_repo`），
 但它能存取帳號下所有 repo。GitHub App 的 installation token 一小時就過期，而這裡不會自動更新，所以不能用。
-PAT 到期後要換新並重新部署（期間 HTTPS 與 REST API 會失敗並退回 SSH）。
+PAT 到期後到管理後台換新（期間 HTTPS 與 REST API 會失敗並退回 SSH）。
 只有 token 的帳號不需要 SSH key，這時 Secret Access Key 是另外設定的 `secret`。
 
 > 建議使用 **Workers Paid**：SHA-1 與（SSH 時的）加密仍在 wasm 裡執行，MB 級的寫入與 multipart 完成會超過 Free 方案的 10 ms CPU。
@@ -143,7 +148,7 @@ export CLOUDFLARE_API_TOKEN=...
 
 # 2. 設定
 cp deploy/terraform/terraform.tfvars.example deploy/terraform/terraform.tfvars
-$EDITOR deploy/terraform/terraform.tfvars      # account_id、ssh_key_files、custom_domain …
+$EDITOR deploy/terraform/terraform.tfvars      # account_id、admin_setup_token、custom_domain …
 
 # 3. 部署（先編譯 wasm，再 terraform apply）
 make tf-init
@@ -151,14 +156,10 @@ make deploy
 terraform -chdir=deploy/terraform output endpoint
 ```
 
-* `ssh_key_files = { "<GitHub 帳號>" = "~/.ssh/xxx" }` 會在 plan 時讀取私鑰並存成 `SSH_KEYS` secret；
-  CI 可改用 `TF_VAR_ssh_keys_json` 直接傳入完整 JSON。**私鑰會進入 Terraform state**，
-  請使用有加密的 remote backend（`versions.tf` 有說明）。
-* 兩者都不設定時，Terraform 不管理 `SSH_KEYS`（`keep_bindings = ["secret_text"]`），
-  改用 `npx wrangler secret put SSH_KEYS --name github2s3` 設定，之後的 apply 會保留它。
-* `buckets = { "<GitHub 帳號>" = ["repo-a", "repo-b"] }`：ListBuckets 要回傳的 repo（git 無法列出 repo，
-  而 GUI 工具通常從 bucket 清單開始）；`settings` 裡設 `RESTRICT_BUCKETS = "1"` 時也是允許清單。
-* `github_tokens = { "<GitHub 帳號>" = "github_pat_..." }`：與 `ssh_key_files` 一起使用，存成該帳號的 `token`。
+* 帳號與公開 bucket 不在 Terraform 裡：第一次部署後到管理後台新增，私鑰與 token 不會進入 Terraform state。
+* `admin_setup_token` 會成為 `ADMIN_SETUP_TOKEN` secret（見[第一次使用](#管理後台)）。沒有設定它時，
+  用 `npx wrangler secret put` 設定的 `ADMIN_SETUP_TOKEN` 在 apply 後會保留（`keep_bindings = ["secret_text"]`）；
+  有設定時，其他 secret 會被移除，例如舊版的 `SSH_KEYS`（已不再讀取）。
 * 其他設定放在 `settings`（對應下方「設定」表格），例如 `HEAD_CACHE_MS`、`MAX_OBJECT_SIZE`。
 * 需要 cloudflare provider **≥ 5.30.0**：它在每次上傳前讀取 Worker 目前的 migration tag，
   已套用的 Durable Object migration 不會重送，所以重複 `apply` 是安全的。
@@ -168,25 +169,21 @@ terraform -chdir=deploy/terraform output endpoint
   （`make build` 會把 commit 與建置時間寫進去）。
 * provider 5.30 在「只有 wasm 變更」的更新時會誤報 `Provider produced inconsistent result`（`etag`），
   `main.tf` 把 wasm 的 SHA-256 以註解附加在主模組最後來避開，`apply` 可正常結束。
-* `terraform.tfstate` 內含私鑰，已列入 `.gitignore`；請勿提交。
+* `terraform.tfstate` 內含管理後台的設定權杖，已列入 `.gitignore`；請勿提交。
 
 ### 方式二：wrangler
 
 ```sh
-jq -n --rawfile k ~/.ssh/github2s3_ed25519 '{"my-github-user": $k}' | npx wrangler secret put SSH_KEYS
-npx wrangler deploy        # 依 wrangler.toml 建立 Durable Object 與 migration
+npx wrangler secret put ADMIN_SETUP_TOKEN   # 建議：一串長的隨機字串，請保存好
+npx wrangler deploy                          # 依 wrangler.toml 建立 Durable Object 與 migration
 ```
 
-用[管理後台](#管理後台)管理帳號時，`SSH_KEYS` 可以不設定。
-`SSH_KEYS` 的值也可以是物件：`{"key": "<私鑰>", "token": "<GitHub token>", "buckets": ["repo-a","repo-b"], "secret": "<額外接受的短 secret>"}`。
-`key` 與 `token` 至少要有一個；沒有 `key` 時必須設定 `secret`（當作 Secret Access Key）。
-`buckets` 會出現在 ListBuckets 的結果裡（git 無法列出 repo）。KV 快取可在 `wrangler.toml` 綁定為 `BLOB_META`（可選）。
-token 需要該 repo 的 Contents 讀寫權限（git over HTTPS、REST 的 blob 與 tree 都包含在內）。
+接著到[管理後台](#管理後台)新增帳號與公開 bucket。KV 快取可在 `wrangler.toml` 綁定為 `BLOB_META`（可選）。
 
 ## 管理後台
 
-靜態網頁（`web/`）可以管理帳號（Access Key ID、SSH 私鑰、PAT、Secret Access Key、Buckets）、公開 bucket 與設定，
-不用重新部署。`.github/workflows/pages.yml` 會把它部署到 GitHub Pages，網頁再呼叫 Worker 的 `/__admin/*` API。
+靜態網頁（`web/`）可以管理帳號（Access Key ID、PAT、Secret Access Key、帳號 SSH 私鑰，以及各自可有 deploy key 的
+Buckets）、公開 bucket 與設定，不用重新部署。帳號與公開 bucket 只存在這裡。`.github/workflows/pages.yml` 會把它部署到 GitHub Pages，網頁再呼叫 Worker 的 `/__admin/*` API。
 
 ```
 瀏覽器（GitHub Pages，web/）──HTTPS + bearer token──▶ 前端 Worker /__admin/*
@@ -195,7 +192,7 @@ token 需要該 repo 的 Contents 讀寫權限（git over HTTPS、REST 的 blob 
                                      管理員、登入工作階段、儲存的設定
                                                           │ 快取 ADMIN_CONFIG_TTL_SECS
                                                           ▼
-                              前端 Worker 與各 repo 物件：環境變數 + 儲存的設定
+              前端 Worker 與各 repo 物件：帳號、公開 bucket、設定（覆蓋環境變數）
 ```
 
 **部署網頁**
@@ -215,13 +212,20 @@ token 需要該 repo 的 Contents 讀寫權限（git over HTTPS、REST 的 blob 
 * **最先完成設定的人就是管理員。** 建議部署前先設定 `ADMIN_SETUP_TOKEN` secret
   （`npx wrangler secret put ADMIN_SETUP_TOKEN`，或 Terraform 的 `admin_setup_token`），首次設定就必須輸入它。
   同一個權杖也能重設忘記的帳密（登入畫面的「忘記密碼？」），已儲存的設定會保留。
-* `ADMIN=off` 關閉管理 API；`ADMIN_ORIGINS` 限制可以呼叫它的來源（例如 `https://you.github.io`）。
+* `ADMIN_ORIGINS` 限制可以呼叫管理 API 的來源（例如 `https://you.github.io`）。
 
 **運作方式**
 
-* 儲存的設定疊加在環境變數之上：後台的帳號與公開 bucket 會併入 `SSH_KEYS` 與 `PUBLIC_BUCKETS`（同名時以後台為準，
-  不分大小寫），後台的設定值取代同名環境變數。來自 `SSH_KEYS` 的帳號以唯讀顯示，可以用同名帳號覆蓋。
+* 帳號與公開 bucket 只來自後台（不再讀取 `SSH_KEYS` 與 `PUBLIC_BUCKETS`）。後台的設定值取代同名環境變數；
   `ADMIN*` 只能在環境變數設定，後台不會把自己鎖在外面。
+* **Deploy key**：GitHub 的 deploy key 只能綁一個 repo，所以每個 bucket 都可以有自己的私鑰。存取某個 repo 時，
+  Worker 用該 bucket 的 deploy key，沒有就用帳號私鑰（有 PAT 時 git 本來就走 HTTPS）。S3 用戶端可以用帳號的
+  Secret Access Key 或帳號私鑰簽所有 bucket，deploy key 只能簽它自己的 bucket。帳號必須有用戶端能簽章的憑證，
+  而且每個 bucket 都要能連到 GitHub。跨 repo 的 CopyObject 走 SSH 時需要兩個 repo 都能用的 key（帳號私鑰）或 PAT。
+* **後端產生金鑰**：bucket 的 deploy key 或帳號私鑰都可以按「產生新金鑰」，儲存時由 Worker 產生 Ed25519 金鑰。
+  私鑰只存在後端、不會回傳；後台接著列出公鑰，並附上該 repo「Add deploy key」頁面的連結（記得勾選
+  **Allow write access**），之後在編輯畫面也能再複製。因為沒有人持有後端產生的私鑰，用戶端不能用它簽章，
+  所以這種帳號需要設定 Secret Access Key（或另外上傳你持有的私鑰）。
 * 每次儲存都會驗證（解析私鑰、建立完整設定）並遞增版本；以舊版本為基礎的儲存會得到 `409`，網頁會重新載入。
   變更在 `ADMIN_CONFIG_TTL_SECS`（10 秒）內生效：前端 Worker 的 isolate 會在背景重新載入，並把使用的版本傳給
   repo 物件，repo 物件也會重新載入，並用新的憑證建立連線。
@@ -231,7 +235,7 @@ token 需要該 repo 的 Contents 讀寫權限（git over HTTPS、REST 的 blob 
   bearer token，以雜湊儲存，有效 12 小時。連續失敗 5 次後鎖定 30 秒，之後每次加倍，最長 15 分鐘。
   變更密碼會登出其他所有工作階段。
 * 狀態存在既有 `RepoObject` 類別的另一個物件（`__github2s3_admin`）的儲存空間，不需要新的綁定或 migration。
-  和 `SSH_KEYS` 一樣，裡面有私鑰與 token：能存取 Cloudflare 帳號的人都讀得到。
+  裡面有私鑰與 token：能存取 Cloudflare 帳號的人都讀得到。
 * `/__admin/` 底下沒有簽章的請求會交給後台；對名為 `__admin` 的 repo 的已簽章 S3 請求仍然正常。
 
 ## Region → ref 規則
@@ -281,15 +285,14 @@ force_path_style = true
 
 ## 公開 bucket（匿名讀取）
 
-`PUBLIC_BUCKETS` 列出可以**不簽章**讀取的 bucket，每個名稱對應到一個 `owner/repo` 與 ref（就像 AWS 的 public-read bucket）：
+在管理後台設定的公開 bucket 可以**不簽章**讀取，每個名稱對應到一個 `owner/repo`、ref，以及是否允許列出
+（就像 AWS 的 public-read bucket）：
 
-```json
-{
-  "photos": "alice/photos",
-  "assets": "alice/site@refs/data/assets",
-  "docs":   {"repo": "alice/docs", "ref": "gh-pages", "list": true}
-}
-```
+| 名稱 | owner/repo | Ref | 允許列出 |
+| --- | --- | --- | --- |
+| `photos` | `alice/photos` | （預設分支） | 否 |
+| `assets` | `alice/site` | `refs/data/assets` | 否 |
+| `docs` | `alice/docs` | `gh-pages` | 是 |
 
 ```sh
 curl https://s3.example.com/photos/2024/a.jpg                       # path-style
@@ -298,9 +301,9 @@ curl "https://s3.example.com/photos/2024/a.jpg?versionId=<commit>"  # 歷史版�
 aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/2024/a.jpg .
 ```
 
-* 只允許 GetObject、HeadObject、HeadBucket；ListObjects 需要 `"list": true`。寫入、子資源（`?acl` 等）一律 `403`。
+* 只允許 GetObject、HeadObject、HeadBucket；ListObjects 需要勾選「允許列出」。寫入、子資源（`?acl` 等）一律 `403`。
 * ref 可以是分支名稱或完整的 `refs/...`；省略時是 repo 的預設分支。
-* 私有 repo 也可以列為公開 bucket：內容由 Worker 用該帳號的 SSH key 或 token 讀取。帳號沒有設定時，只能讀 GitHub 上的公開 repo。
+* 私有 repo 也可以列為公開 bucket：內容由 Worker 用該帳號的 token，或 bucket 的 deploy key／帳號私鑰讀取。帳號沒有設定時，只能讀 GitHub 上的公開 repo。
 * 已簽章的請求照常依 access key 路由，不受影響；未列出的 bucket 對匿名請求回應 `403`。
 * 回應同樣經過邊緣快取與 raw 下載，`CORS_ALLOW_ORIGIN` 也適用（瀏覽器可直接載入）。
 
@@ -341,17 +344,18 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 
 ## 設定
 
+帳號與公開 bucket 在[管理後台](#管理後台)設定。下表是環境變數（`wrangler.toml` / Terraform 的 `settings`），
+除了 `ADMIN*` 之外都能在後台覆蓋。
+
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
-| `SSH_KEYS`（secret） | — | `{"帳號": "私鑰"}`，或 `{"帳號": {"key", "token", "secret", "buckets"}}` |
 | `GIT_TRANSPORT` | `auto` | `auto`：能用 HTTPS 就用（見「傳輸方式」）；`ssh`：只用 SSH；`https`：只用 HTTPS |
 | `GIT_HTTP_BASE` | `https://github.com`（`SSH_HOST` 是 GitHub 時） | git smart HTTP 的位址；`off` 關閉 |
 | `RAW_BASE_URL` | `https://raw.githubusercontent.com`（同上） | 讀取檔案內容的位址；`off` 關閉 |
 | `HTTP_REPO_TEMPLATE` | `REPO_PATH_TEMPLATE` 去掉 `.git` | HTTPS 與 raw 網址裡的 `owner/repo` |
 | `RAW_HEAD_MAX` | `20` | 一個請求最多用幾個 raw HEAD 查大小，超過就從 git 讀 |
 | `PACK_COMPRESSION` | `none` | `none`：push 時 blob 不壓縮（省 CPU）；`auto`：壓縮，但已壓縮的格式除外 |
-| `PUBLIC_BUCKETS` | — | 匿名可讀的 bucket（見「公開 bucket」） |
-| `RESTRICT_BUCKETS` | — | `1` 時每個帳號只能使用 `SSH_KEYS` 裡自己的 `buckets`（讀、寫、CopyObject 的來源都算）；否則該帳號 key 能存取的 repo 都能當 bucket |
+| `RESTRICT_BUCKETS` | — | `1` 時每個帳號只能使用管理後台裡列出的自己的 Buckets（讀、寫、CopyObject 的來源都算）；否則該帳號 key 能存取的 repo 都能當 bucket |
 | `GITHUB_API_BASE` | `https://api.github.com`（`SSH_HOST` 是 GitHub 時） | REST API 位址（需要帳號的 token）；`off` 關閉 |
 | `API_BLOB_MIN_BYTES` | `1048576` | 至少這麼大的 blob 用 REST API 上傳；`off` 關閉 |
 | `BENCH_ENDPOINT` | — | `1` 時提供 `GET /__bench`（見「量測 CPU」） |
@@ -372,7 +376,6 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 | `CORS_ALLOW_ORIGIN` | `*` | 允許的 origin（逗號分隔）；`off` 關閉。請求仍需有效簽章，瀏覽器版 S3 工具需要它 |
 | `DEBUG_HEADERS` | — | `1` 時回應附上 `x-github2s3-stats` |
 | `BLOB_META`（KV 綁定） | — | blob 大小的持久快取 |
-| `ADMIN` | 開啟 | `off` 關閉管理後台 API（`/__admin/*`） |
 | `ADMIN_SETUP_TOKEN`（secret） | — | 管理後台首次設定需要它；持有者可重設管理員帳密 |
 | `ADMIN_ORIGINS` | `*` | 可以呼叫管理 API 的來源（逗號分隔） |
 | `ADMIN_CONFIG_TTL_SECS` | `10` | Worker 沿用後台設定多久後重新載入 |
@@ -389,7 +392,8 @@ cargo run --example probe -- github.com 22 ~/.ssh/id_ed25519 owner/repo.git   # 
 端對端測試會在暫存目錄建立私有 `sshd`（127.0.0.1:2222）、測試金鑰與 bare repos，以及模擬 github.com HTTPS 端的
 `fake_github.py`（127.0.0.1:8788；透過 `git http-backend` 提供 smart HTTP，並提供 raw 檔案、HEAD 與 Range；
 bob 的 repo 是私有的，dave 只有 token），用真正的 workerd runtime 執行前端 Worker 與 Durable Object，
-涵蓋功能（96 項，含傳輸方式、REST API 與公開 bucket）、併發與大物件，以及 `efficiency.py` 的效能指標，最後對每個 repo 跑 `git fsck --strict`。
+透過管理 API 設定帳號（`configure.py`），涵蓋功能（96 項，含傳輸方式、REST API 與公開 bucket，最後對每個 repo
+跑 `git fsck --strict`）、併發與大物件、`efficiency.py` 的效能指標，以及管理 API 與每個 bucket 的 deploy key（`test_admin.py`）。
 
 ## 程式結構
 
@@ -399,7 +403,7 @@ src/git/            pkt-line、protocol v2 fetch/ls-refs、receive-pack push、s
 src/service.rs      每個 repo 的服務：傳輸選擇（HTTPS / SSH）、連線池、raw 位址、head 追蹤、oid 快取、寫入合併（group commit）
 src/github.rs       GitHub REST API：blob 上傳（串流 base64）、含大小的 tree 列表
 src/bench.rs        GET /__bench 的 CPU 微基準測試
-src/admin.rs        管理後台 API：管理員、登入工作階段、疊加在環境變數上的設定
+src/admin.rs        管理後台 API：管理員、登入工作階段、帳號（deploy key）、公開 bucket、覆蓋的設定
 src/s3/             SigV4、XML、路由與各項 S3 操作
 src/worker_entry.rs 前端 Worker（路由、公開 bucket、邊緣快取、raw 下載）與 Durable Object（SQLite multipart 暫存、keepalive alarm）
 deploy/terraform/   Terraform 部署（Worker、Durable Object、KV、網域）

@@ -39,18 +39,14 @@ SSH_PORT = "22"
 # SSH_KEEPALIVE_SECS = "30"         # ping idle SSH connections from an alarm
 # API_BLOB_MIN_BYTES = "1048576"    # blobs this large go through the REST API (needs a token)
 # BENCH_ENDPOINT = "1"              # GET /__bench: CPU micro-benchmarks (debug only)
-# PUBLIC_BUCKETS = '{"photos": "alice/photos", "docs": {"repo": "alice/docs", "ref": "gh-pages", "list": true}}'
-# RESTRICT_BUCKETS = "1"            # accounts may only use the `buckets` listed in SSH_KEYS
-# ADMIN = "off"                     # disable the admin panel API (/__admin/*)
+# RESTRICT_BUCKETS = "1"            # accounts may only use the buckets listed in the admin panel
 # ADMIN_ORIGINS = "https://you.github.io"  # origins allowed to call the admin API (default *)
 # ADMIN_CONFIG_TTL_SECS = "10"      # how long Workers reuse the panel's configuration
 
-# Accounts, public buckets and most settings can also be managed in the
-# admin panel (web/); its values are laid over these.
+# Accounts (SSH keys, per-repository deploy keys, PAT, secret, buckets) and
+# public buckets are managed in the admin panel (web/); it can also override
+# the settings above.
 #
-# Secrets (set with `wrangler secret put SSH_KEYS`):
-#   SSH_KEYS = {"<github-account>": "<OpenSSH private key>"}
-#   or {"<github-account>": {"key": "<private key>", "token": "<GitHub token>"}}
-#   or, without SSH: {"<github-account>": {"token": "<GitHub token>", "secret": "<S3 secret key>"}}
-#   ADMIN_SETUP_TOKEN = "<random string>"  (optional, recommended: guards the
-#   admin panel's first-time setup and lets you reset its credentials)
+# Secret (recommended; `npx wrangler secret put ADMIN_SETUP_TOKEN`):
+#   ADMIN_SETUP_TOKEN = "<random string>"  guards the admin panel's
+#   first-time setup and lets you reset its credentials

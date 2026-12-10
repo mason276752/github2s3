@@ -2,8 +2,8 @@
 //!
 //! * The front worker (`fetch`) reads the (unverified) access key and bucket,
 //!   and forwards the request to that repository's Durable Object, placed near
-//!   GitHub. Unsigned GET/HEAD requests for a bucket listed in
-//!   `PUBLIC_BUCKETS` are forwarded too, as anonymous reads.
+//!   GitHub. Unsigned GET/HEAD requests for a public bucket (set in the
+//!   admin panel) are forwarded too, as anonymous reads.
 //! * For GetObject the Durable Object answers with metadata only, and the
 //!   front worker streams the body from, in order: the edge cache, the raw
 //!   file host (`raw.githubusercontent.com`, addressed by commit), or the
@@ -15,7 +15,7 @@
 //!   in its SQLite storage.
 //! * The admin panel's API (`/__admin/*`) is served by one more object of
 //!   the same class, named [`admin::OBJECT_NAME`], which also stores the
-//!   configuration the panel manages. Workers cache it for
+//!   configuration (accounts, public buckets, settings). Workers cache it for
 //!   `ADMIN_CONFIG_TTL_SECS`; the front worker tells repository objects
 //!   which version it used, so they reload when it changes.
 
@@ -400,15 +400,6 @@ fn lookup(env: &Env, key: &str) -> Option<String> {
         .or_else(|| env.var(key).ok().map(|v| v.to_string()))
 }
 
-fn load_config(env: &Env) -> std::result::Result<Config, String> {
-    Config::from_lookup(|k| lookup(env, k))
-        .map_err(|e| format!("worker configuration error: {}", e.msg))
-}
-
-fn admin_enabled(env: &Env) -> bool {
-    admin::enabled(&|k: &str| lookup(env, k))
-}
-
 fn admin_stub(env: &Env) -> worker::Result<Stub> {
     env.durable_object("REPO")?.get_by_name(admin::OBJECT_NAME)
 }
@@ -472,16 +463,9 @@ async fn reload_front(env: &Env) -> std::result::Result<(Rc<Config>, u64), Strin
 }
 
 /// The configuration for a front worker request, and the stored version it
-/// includes (`None` with the admin panel off: environment only). A copy
-/// older than `ADMIN_CONFIG_TTL_SECS` still serves the request while a
-/// fresh one loads in the background.
-async fn front_config(
-    env: &Env,
-    ctx: &Context,
-) -> std::result::Result<(Rc<Config>, Option<u64>), String> {
-    if !admin_enabled(env) {
-        return load_config(env).map(|c| (Rc::new(c), None));
-    }
+/// includes. A copy older than `ADMIN_CONFIG_TTL_SECS` still serves the
+/// request while a fresh one loads in the background.
+async fn front_config(env: &Env, ctx: &Context) -> std::result::Result<(Rc<Config>, u64), String> {
     let now = Date::now().as_millis();
     let cached = FRONT.with(|f| {
         f.borrow()
@@ -489,7 +473,7 @@ async fn front_config(
             .map(|c| (c.cfg.clone(), c.version, c.loaded))
     });
     let Some((cfg, version, loaded)) = cached else {
-        return reload_front(env).await.map(|(c, v)| (c, Some(v)));
+        return reload_front(env).await;
     };
     let ttl = admin::config_ttl_ms(&|k: &str| lookup(env, k));
     let running = RELOADING.with(Cell::get);
@@ -503,7 +487,7 @@ async fn front_config(
             RELOADING.with(|r| r.set(0));
         });
     }
-    Ok((cfg, Some(version)))
+    Ok((cfg, version))
 }
 
 /// `/__admin/*`: CORS preflights are answered here, everything else by the
@@ -626,7 +610,7 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     };
     // The admin API works even while the configuration is invalid, so the
     // panel can fix it.
-    if admin::is_admin_request(&http) && admin_enabled(&env) {
+    if admin::is_admin_request(&http) {
         return admin_front(req, &env, &http).await;
     }
     let (cfg, config_version) = match front_config(&env, &ctx).await {
@@ -692,9 +676,7 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     fwd_headers.set(H_OWNER, &owner)?;
     fwd_headers.set(H_REPO, &repo)?;
     fwd_headers.set(H_HOST, &host)?;
-    if let Some(v) = config_version {
-        fwd_headers.set(H_CONFIG, &v.to_string())?;
-    }
+    fwd_headers.set(H_CONFIG, &config_version.to_string())?;
     if let Some(name) = &public {
         fwd_headers.set(H_PUBLIC, name)?;
     }
@@ -1054,8 +1036,7 @@ async fn finish(
 pub struct RepoObject {
     state: State,
     env: Env,
-    /// The configuration and the stored version it includes (0 with the
-    /// admin panel off).
+    /// The configuration and the stored version it includes.
     cfg: RefCell<Option<(Rc<Config>, u64)>>,
     svc: RefCell<Option<Rc<RepoService<WorkerPlatform>>>>,
     alarm_set: Cell<bool>,
@@ -1077,13 +1058,8 @@ impl RepoObject {
                 return Ok(c.clone());
             }
         }
-        let (cfg, version) = if admin_enabled(&self.env) {
-            let stored = fetch_stored(&self.env).await?;
-            let cfg = build_config(&self.env, &stored)?;
-            (cfg, stored.version)
-        } else {
-            (load_config(&self.env)?, 0)
-        };
+        let stored = fetch_stored(&self.env).await?;
+        let (cfg, version) = (build_config(&self.env, &stored)?, stored.version);
         let mut slot = self.cfg.borrow_mut();
         match slot.as_ref() {
             // A concurrent request loaded a newer one meanwhile.
@@ -1148,10 +1124,11 @@ impl RepoObject {
         }
         let (name, key, token) = match cfg.account(owner) {
             Some(account) => {
-                let key = match &account.key_text {
+                // The repository's deploy key, else the account's key.
+                let key = match account.key_for(repo) {
                     Some(k) => Some(
                         crate::ssh::keys::parse_private_key(k)
-                            .map_err(|e| format!("SSH key for '{owner}': {}", e.msg))?,
+                            .map_err(|e| format!("SSH key for '{owner}/{repo}': {}", e.msg))?,
                     ),
                     None => None,
                 };

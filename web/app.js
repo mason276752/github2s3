@@ -380,7 +380,10 @@ async function loadConfig() {
 function baseUpdate(cfg) {
   return {
     version: cfg.version,
-    accounts: Object.fromEntries(Object.entries(cfg.accounts).map(([n, a]) => [n, { buckets: a.buckets }])),
+    // Bucket names only: their deploy keys are kept.
+    accounts: Object.fromEntries(
+      Object.entries(cfg.accounts).map(([n, a]) => [n, { buckets: a.buckets.map((b) => ({ name: b.name })) }]),
+    ),
     public_buckets: structuredClone(cfg.public_buckets),
     settings: { ...cfg.settings },
   };
@@ -390,9 +393,11 @@ async function saveConfig(mutate) {
   const update = baseUpdate(state.config);
   mutate(update);
   try {
-    state.config = await api("PUT", "config", update);
+    const saved = await api("PUT", "config", update);
+    const { generated, ...view } = saved;
+    state.config = view;
     toast(t("saved", { v: state.config.version }));
-    return true;
+    return saved;
   } catch (e) {
     if (e.status === 409 && e.code === "VersionConflict") {
       await loadConfig().catch(() => {});
@@ -457,14 +462,17 @@ function credChips(a) {
 }
 
 function bucketChips(list) {
-  return list?.length ? list.map((b) => chip(b, "bucket")) : h("span", { class: "muted" }, t("none"));
+  if (!list?.length) return h("span", { class: "muted" }, t("none"));
+  return list.map((b) => {
+    const c = chip(b.key ? `${b.name} 🔑` : b.name, b.key?.error ? "warn" : "bucket");
+    if (b.key) c.title = b.key.error || `${t("bucket.key")}: ${b.key.fingerprint}`;
+    return c;
+  });
 }
 
 function accountsTab() {
   const cfg = state.config;
   const names = Object.keys(cfg.accounts);
-  const lower = new Set(names.map((n) => n.toLowerCase()));
-  const envOnly = cfg.env.accounts.filter((n) => !lower.has(n.toLowerCase()));
   const rows = names.map((name) => {
     const a = cfg.accounts[name];
     return h(
@@ -482,19 +490,6 @@ function accountsTab() {
       ),
     );
   });
-  const envRows = envOnly.map((name) =>
-    h(
-      "tr",
-      { class: "env" },
-      h("td", { "data-label": t("accounts.col.id") }, h("code", {}, name), " ", chip(t("accounts.env"), "env")),
-      h("td", { colspan: 2, class: "muted" }, t("accounts.env.help")),
-      h(
-        "td",
-        { class: "actions" },
-        h("button", { class: "btn small", onclick: () => accountDialog(null, name) }, t("accounts.override")),
-      ),
-    ),
-  );
   return [
     h(
       "div",
@@ -502,7 +497,7 @@ function accountsTab() {
       h("p", { class: "muted" }, t("accounts.intro")),
       h("button", { class: "btn primary", onclick: () => accountDialog(null) }, t("accounts.add")),
     ),
-    rows.length + envRows.length
+    rows.length
       ? h(
           "table",
           { class: "table" },
@@ -511,7 +506,7 @@ function accountsTab() {
             {},
             h("tr", {}, h("th", {}, t("accounts.col.id")), h("th", {}, t("accounts.col.creds")), h("th", {}, t("accounts.col.buckets")), h("th", {})),
           ),
-          h("tbody", {}, rows, envRows),
+          h("tbody", {}, rows),
         )
       : h("p", { class: "empty" }, t("accounts.empty")),
   ];
@@ -533,92 +528,99 @@ function randomSecret(n = 40) {
   return out.join("");
 }
 
-/// An input for a write-only secret. `value()` is undefined (keep),
-/// "" (remove) or the new value.
-function secretInput({ current, multiline, placeholder, generate, info }) {
-  let mode = current ? "keep" : "new";
+/// `value()` of a key input that asks the server to generate the key.
+const GENERATE = Symbol("generate");
+
+/// An input for a write-only secret. `value()` is undefined (keep), ""
+/// (remove), GENERATE (a new key made on the server) or the new value.
+/// `addLabel`: start collapsed behind a button while nothing is set;
+/// `keygen`: offer to generate the key on the server.
+function secretInput({ current, multiline, placeholder, generate, info, addLabel, keygen }) {
+  const initial = current ? "keep" : addLabel ? "absent" : "new";
+  let mode = initial;
   const input = multiline
     ? h("textarea", { rows: 6, spellcheck: "false", autocomplete: "off", placeholder, class: "mono" })
     : h("input", { type: "password", autocomplete: "new-password", spellcheck: "false", placeholder, class: "mono" });
   const note = h("p", { class: "help" });
   const box = h("div", { class: "secret-field" });
+  const btn = (label, onclick, cls = "btn small") => h("button", { type: "button", class: cls, onclick }, label);
+  const go = (m, focus) => () => {
+    mode = m;
+    if (m !== "new" && m !== "replace") input.value = "";
+    render();
+    if (focus) input.focus();
+  };
+  const genBtn = () => keygen && btn(current ? t("key.regenerate") : t("key.generate"), go("generate"));
   const render = () => {
     const parts = [];
-    if (mode === "keep") {
+    if (mode === "absent") {
+      parts.push(h("div", { class: "row" }, btn(addLabel, go("new", true), "btn small ghost"), genBtn()));
+    } else if (mode === "keep") {
       parts.push(
         h(
           "div",
           { class: "row" },
           chip(t("account.set"), "ok"),
-          h("button", { type: "button", class: "btn small", onclick: () => ((mode = "replace"), render(), input.focus()) }, t("replace")),
-          h("button", { type: "button", class: "btn small danger", onclick: () => ((mode = "remove"), render()) }, t("remove")),
+          current.generated && chip(t("key.generated"), "key"),
+          btn(t("replace"), go("replace", true)),
+          genBtn(),
+          btn(t("remove"), go("remove"), "btn small danger"),
         ),
         info && info(current),
       );
     } else if (mode === "remove") {
-      parts.push(
-        h(
-          "div",
-          { class: "row" },
-          chip(t("account.willRemove"), "warn"),
-          h("button", { type: "button", class: "btn small", onclick: () => ((mode = "keep"), render()) }, t("undo")),
-        ),
-      );
+      parts.push(h("div", { class: "row" }, chip(t("account.willRemove"), "warn"), btn(t("undo"), go(initial))));
+    } else if (mode === "generate") {
+      parts.push(h("div", { class: "row" }, chip(t("key.willGenerate"), "key"), btn(t("undo"), go(initial))));
     } else {
       const tools = [];
       if (!multiline) {
-        tools.push(
-          h(
-            "button",
-            {
-              type: "button",
-              class: "btn small ghost",
-              onclick: () => (input.type = input.type === "password" ? "text" : "password"),
-            },
-            "👁",
-          ),
-        );
+        tools.push(btn("👁", () => (input.type = input.type === "password" ? "text" : "password"), "btn small ghost"));
       }
       if (generate) {
         tools.push(
-          h(
-            "button",
-            {
-              type: "button",
-              class: "btn small",
-              onclick: () => {
-                input.value = randomSecret();
-                input.type = "text";
-                note.textContent = t("account.secret.generated");
-              },
-            },
-            t("generate"),
-          ),
+          btn(t("generate"), () => {
+            input.value = randomSecret();
+            input.type = "text";
+            note.textContent = t("account.secret.generated");
+          }),
           copyButton(() => input.value),
         );
       }
-      if (mode === "replace") {
-        tools.push(h("button", { type: "button", class: "btn small ghost", onclick: () => ((mode = "keep"), (input.value = ""), render()) }, t("undo")));
-      }
+      if (mode === "replace") tools.push(btn(t("undo"), go("keep"), "btn small ghost"));
+      else if (addLabel) tools.push(btn(t("cancel"), go("absent"), "btn small ghost"));
       parts.push(h("div", { class: "row grow" }, input, tools), note);
     }
     box.replaceChildren(...parts.filter(Boolean));
   };
   render();
+  const typed = () => !!input.value.trim();
   return {
     el: box,
     input,
     value: () => {
-      if (mode === "keep") return undefined;
+      if (mode === "keep" || mode === "absent") return undefined;
       if (mode === "remove") return "";
-      const v = input.value.trim();
-      return v ? input.value : undefined;
+      if (mode === "generate") return GENERATE;
+      return typed() ? input.value : undefined;
     },
-    willHave: () => (mode === "keep" ? true : mode === "remove" ? false : !!input.value.trim()),
+    willHave: () => (mode === "keep" || mode === "generate" ? true : mode === "remove" || mode === "absent" ? false : typed()),
+    /// Whether the user holds this key (so S3 clients can sign with it):
+    /// keys generated on the server never leave it.
+    held: () => (mode === "keep" ? !current.generated : mode === "new" || mode === "replace" ? typed() : false),
   };
 }
 
-function keyInfo(k) {
+const ghDeployKeyUrl = (owner, repo) =>
+  `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/settings/keys/new`;
+const GH_USER_KEY_URL = "https://github.com/settings/ssh/new";
+
+function ghLink(href, label) {
+  return h("a", { class: "btn small", href, target: "_blank", rel: "noopener noreferrer" }, `${label} ↗`);
+}
+
+/// A stored key: fingerprint, and its public key to copy to GitHub.
+function keyInfo(k, link) {
   if (k.error) return h("p", { class: "alert error" }, k.error);
   return h(
     "div",
@@ -629,19 +631,122 @@ function keyInfo(k) {
         "div",
         {},
         h("p", { class: "help" }, t("account.key.public")),
-        h("div", { class: "row grow" }, h("code", { class: "pubkey" }, k.public_key), copyButton(() => k.public_key)),
+        h("div", { class: "row grow" }, h("code", { class: "pubkey" }, k.public_key), copyButton(() => k.public_key), link),
       ),
   );
 }
 
-function accountDialog(name, prefillName) {
+/// After a save that generated keys: their public halves, to add on GitHub.
+function showGenerated(list) {
+  const dlg = openDialog(
+    h(
+      "div",
+      {},
+      h("h2", {}, t("generated.title")),
+      h("p", { class: "help" }, t("generated.intro")),
+      list.map((g) =>
+        h(
+          "div",
+          { class: "bucket-row" },
+          h("strong", {}, g.bucket ? `${g.account}/${g.bucket}` : t("generated.account", { account: g.account })),
+          keyInfo(
+            g,
+            g.bucket
+              ? ghLink(ghDeployKeyUrl(g.account, g.bucket), t("key.github.deploy"))
+              : ghLink(GH_USER_KEY_URL, t("key.github.user")),
+          ),
+        ),
+      ),
+      h("div", { class: "row end" }, h("button", { class: "btn primary", onclick: () => dlg.close() }, t("close"))),
+    ),
+  );
+}
+
+/// The bucket list of the account dialog: a repository name per row, each
+/// with an optional deploy key (a GitHub deploy key reaches one repository).
+function bucketEditor(current, owner) {
+  const list = h("div", { class: "bucket-list" });
+  const rows = [];
+  const add = (b) => {
+    const name = h("input", {
+      value: b?.name || "",
+      placeholder: t("bucket.name"),
+      pattern: "[A-Za-z0-9._\\-]+",
+      maxlength: 100,
+      spellcheck: "false",
+      class: "mono",
+      // A stored deploy key stays with its repository name.
+      readonly: b?.key ? true : null,
+      title: b?.key ? t("bucket.rename") : null,
+    });
+    const key = secretInput({
+      current: b?.key,
+      multiline: true,
+      placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----",
+      info: (k) => keyInfo(k, owner && ghLink(ghDeployKeyUrl(owner, b.name), t("key.github.deploy"))),
+      addLabel: `+ ${t("bucket.addKey")}`,
+      keygen: true,
+    });
+    const row = { name, key, el: null };
+    row.el = h(
+      "div",
+      { class: "bucket-row" },
+      h(
+        "div",
+        { class: "row grow" },
+        name,
+        h(
+          "button",
+          {
+            type: "button",
+            class: "btn small danger",
+            onclick: () => {
+              rows.splice(rows.indexOf(row), 1);
+              row.el.remove();
+            },
+          },
+          t("remove"),
+        ),
+      ),
+      key.el,
+    );
+    rows.push(row);
+    list.append(row.el);
+    return row;
+  };
+  (current || []).forEach(add);
+  const el = h(
+    "div",
+    {},
+    list,
+    h("button", { type: "button", class: "btn small", onclick: () => add().name.focus() }, `+ ${t("bucket.add")}`),
+  );
+  return {
+    el,
+    focus: () => (rows[0] || add()).name.focus(),
+    /// [{name, key?}] for the update; `key` absent keeps a stored one.
+    value: () =>
+      rows
+        .map((r) => {
+          const entry = { name: r.name.value.trim() };
+          const v = r.key.value();
+          if (v === GENERATE) entry.generate = true;
+          else if (v !== undefined) entry.key = v;
+          return entry;
+        })
+        .filter((b) => b.name),
+    rows: () => rows.filter((r) => r.name.value.trim()),
+  };
+}
+
+function accountDialog(name) {
   const cfg = state.config;
   const a = name ? cfg.accounts[name] : null;
   const id = h("input", {
     required: true,
     maxlength: 39,
     pattern: "[A-Za-z0-9._\\-]+",
-    value: name || prefillName || "",
+    value: name || "",
     autocomplete: "off",
     spellcheck: "false",
   });
@@ -649,12 +754,13 @@ function accountDialog(name, prefillName) {
     current: a?.key,
     multiline: true,
     placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----",
-    info: keyInfo,
+    info: (k) => keyInfo(k, ghLink(GH_USER_KEY_URL, t("key.github.user"))),
+    addLabel: `+ ${t("account.key.add")}`,
+    keygen: true,
   });
   const token = secretInput({ current: a?.token, placeholder: "github_pat_…", info: (c) => h("p", { class: "help mono" }, c.hint) });
   const secret = secretInput({ current: a?.secret, placeholder: t("account.paste"), generate: true });
-  const buckets = h("textarea", { rows: 3, spellcheck: "false", class: "mono" });
-  buckets.value = (a?.buckets || []).join("\n");
+  const buckets = bucketEditor(a?.buckets, name);
   const err = h("p", { class: "alert error", hidden: true });
 
   const form = h(
@@ -663,38 +769,45 @@ function accountDialog(name, prefillName) {
       method: "dialog",
       onsubmit: (e) => {
         e.preventDefault();
-        if (!key.willHave() && !(token.willHave() && secret.willHave())) {
+        // The same rules as the server: something to sign with, and a way
+        // into GitHub for every listed repository.
+        const rows = buckets.rows();
+        // Keys generated on the server never leave it: clients cannot sign with them.
+        const canSign = secret.willHave() || key.held() || rows.some((r) => r.key.held());
+        const reach =
+          key.willHave() || token.willHave() || (rows.length > 0 && rows.every((r) => r.key.willHave()));
+        if (!canSign || !reach) {
           err.textContent = t("account.need");
           err.hidden = false;
           return;
         }
         const newName = id.value.trim();
-        const entry = {
-          buckets: buckets.value.split(/[\s,]+/).map((b) => b.trim()).filter(Boolean),
-        };
+        const entry = { buckets: buckets.value() };
         for (const [k, inp] of [["key", key], ["token", token], ["secret", secret]]) {
           const v = inp.value();
-          if (v !== undefined) entry[k] = v;
+          if (v === GENERATE) entry.generate_key = true;
+          else if (v !== undefined) entry[k] = v;
         }
         if (name && newName !== name) entry.from = name;
         busy(form, async () => {
-          const ok = await saveConfig((u) => {
+          const saved = await saveConfig((u) => {
             if (name) delete u.accounts[name];
             u.accounts[newName] = entry;
           });
-          if (ok) {
+          if (saved) {
             dlg.close();
             renderDashboard();
+            if (saved.generated?.length) showGenerated(saved.generated);
           }
         });
       },
     },
     h("h2", {}, name ? t("account.edit", { name }) : t("account.new")),
     field(t("account.id"), id, t("account.id.help")),
-    h("div", { class: "field" }, h("label", {}, t("account.key")), key.el, h("p", { class: "help" }, t("account.key.help"))),
+    h("div", { class: "field" }, h("label", {}, t("account.buckets")), buckets.el, h("p", { class: "help" }, t("account.buckets.help"))),
     h("div", { class: "field" }, h("label", {}, t("account.token")), token.el, h("p", { class: "help" }, t("account.token.help"))),
     h("div", { class: "field" }, h("label", {}, t("account.secret")), secret.el, h("p", { class: "help" }, t("account.secret.help"))),
-    field(t("account.buckets"), buckets, t("account.buckets.help")),
+    h("div", { class: "field" }, h("label", {}, t("account.key")), key.el, h("p", { class: "help" }, t("account.key.help"))),
     h("p", { class: "help" }, t("account.need")),
     err,
     h(
@@ -705,7 +818,7 @@ function accountDialog(name, prefillName) {
     ),
   );
   const dlg = openDialog(form);
-  (name ? buckets : id).focus();
+  name ? buckets.focus() : id.focus();
 }
 
 function openDialog(content) {
@@ -718,13 +831,17 @@ function openDialog(content) {
 
 function connectInfo(name, a) {
   const region = "auto";
+  const bucket = a.buckets?.[0]?.name || "<repo>";
+  // What clients sign with: the account secret, else the account key, else
+  // the bucket's own deploy key.
+  const how = a.secret ? "secret" : a.key && !a.key.generated ? "key" : "deploy";
   const lines = [
     `export AWS_ACCESS_KEY_ID=${name}`,
-    a.key
-      ? `export AWS_SECRET_ACCESS_KEY="$(sed '1d;$d' ~/.ssh/<private key> | tr -d '\\n')"`
-      : `export AWS_SECRET_ACCESS_KEY='<secret access key>'`,
+    how === "secret"
+      ? `export AWS_SECRET_ACCESS_KEY='<secret access key>'`
+      : `export AWS_SECRET_ACCESS_KEY="$(sed '1d;$d' ~/.ssh/<private key> | tr -d '\\n')"`,
     `export AWS_DEFAULT_REGION=${region}`,
-    `aws --endpoint-url ${state.endpoint} s3 ls s3://${a.buckets?.[0] || "<repo>"}/`,
+    `aws --endpoint-url ${state.endpoint} s3 ls s3://${bucket}/`,
   ];
   const snippet = lines.join("\n");
   const kv = (k, v) => h("tr", {}, h("th", {}, k), h("td", {}, v));
@@ -738,7 +855,7 @@ function connectInfo(name, a) {
         { class: "kv" },
         kv("Endpoint", h("code", {}, state.endpoint)),
         kv("Access Key ID", h("code", {}, name)),
-        kv("Secret Access Key", a.key ? t("connect.secret.key") : t("connect.secret.secret")),
+        kv("Secret Access Key", t(`connect.secret.${how}`)),
         kv("Region", t("connect.region")),
       ),
       h("pre", { class: "snippet" }, snippet),
@@ -796,7 +913,6 @@ function publicTab() {
       ),
       tbody,
     ),
-    cfg.env.public_buckets.length > 0 && h("p", { class: "help" }, t("public.env", { names: cfg.env.public_buckets.join(", ") })),
     h(
       "div",
       { class: "row between foot" },

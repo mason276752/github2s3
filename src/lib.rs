@@ -2,7 +2,8 @@
 //! whose regions are git refs. Every write becomes a commit, pushed over SSH.
 //!
 //! * Access Key ID     → GitHub account (repository owner)
-//! * Secret Access Key → that account's SSH private key
+//! * Secret Access Key → the account's secret, or an SSH private key it uses
+//!   (the account key, or the bucket's own deploy key)
 //! * Bucket            → repository name
 //! * Region            → branch / ref (`main`, `refs/data/xxx`, ...)
 

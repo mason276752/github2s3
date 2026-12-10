@@ -3,10 +3,9 @@
 //! The panel (a static page, e.g. on GitHub Pages) talks to `/__admin/*` on
 //! the Worker. Everything it manages lives in one Durable Object
 //! ([`OBJECT_NAME`]): the administrator's credentials, sessions, and a
-//! [`StoredConfig`] (accounts, public buckets, settings) that is laid over
-//! the environment: stored accounts and public buckets are merged into
-//! `SSH_KEYS` / `PUBLIC_BUCKETS` (a stored entry replaces an environment
-//! entry of the same name), stored settings replace environment variables.
+//! [`StoredConfig`]: the accounts (Access Key ID, SSH key, PAT, S3 secret,
+//! buckets with their own deploy keys) and public buckets, which exist only
+//! here, and settings that replace environment variables of the same name.
 //!
 //! The first request to `setup` creates the administrator (optionally
 //! guarded by `ADMIN_SETUP_TOKEN`). Secrets are write-only: the API never
@@ -15,7 +14,7 @@
 //! This module is independent of the runtime: storage goes through
 //! [`AdminStore`], so the whole API is tested natively.
 
-use crate::config::Config;
+use crate::config::{AccountSpec, BucketSpec, Config, PublicBucket};
 use crate::error::Result;
 use crate::s3::{HttpRequest, HttpResponse};
 use crate::{bail, err};
@@ -35,9 +34,7 @@ pub const OBJECT_NAME: &str = "__github2s3_admin";
 pub const H_VERSION: &str = "x-github2s3-config-version";
 
 /// Settings the panel may override (see the README's configuration table).
-/// `SSH_KEYS` and `PUBLIC_BUCKETS` are edited as accounts and public
-/// buckets; `ADMIN*` stay in the environment so the panel cannot lock
-/// itself out.
+/// `ADMIN*` stay in the environment so the panel cannot lock itself out.
 pub const SETTING_KEYS: &[&str] = &[
     "RESTRICT_BUCKETS",
     "GIT_TRANSPORT",
@@ -118,17 +115,71 @@ pub fn stored_config(s: &dyn AdminStore) -> Result<StoredConfig> {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredAccount {
-    /// OpenSSH private key.
+    /// OpenSSH private key for every repository without its own deploy key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// GitHub personal access token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    /// Extra S3 secret access key (required without a private key).
+    /// S3 secret access key accepted for every bucket of the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
     #[serde(default)]
-    pub buckets: Vec<String>,
+    pub buckets: Vec<StoredBucket>,
+    /// `key` was generated here: nobody else holds it, so clients cannot sign with it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key_generated: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A repository of an account, with its own deploy key if it has one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BucketForm")]
+pub struct StoredBucket {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The deploy key was generated here (only its public key was handed out).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub generated: bool,
+}
+
+/// A bucket is stored as an object; a bare name (the first stored format)
+/// is still read.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BucketForm {
+    Name(String),
+    Full {
+        name: String,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        generated: bool,
+    },
+}
+
+impl From<BucketForm> for StoredBucket {
+    fn from(f: BucketForm) -> Self {
+        match f {
+            BucketForm::Name(name) => StoredBucket {
+                name,
+                ..Default::default()
+            },
+            BucketForm::Full {
+                name,
+                key,
+                generated,
+            } => StoredBucket {
+                name,
+                key,
+                generated,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -154,45 +205,40 @@ pub struct StoredConfig {
     pub settings: BTreeMap<String, String>,
 }
 
-/// Merge `stored` entries into the JSON object held by an environment
-/// variable; a stored entry replaces an environment entry of the same
-/// (case-insensitive) name. An unparseable environment value is kept as is
-/// when there is nothing to merge, so `Config` reports the error.
-fn merge_json<T: Serialize>(env: Option<String>, stored: &BTreeMap<String, T>) -> Option<String> {
-    if stored.is_empty() {
-        return env;
-    }
-    let mut map: Map<String, Value> = match env.as_deref().map(str::trim) {
-        None | Some("") => Map::new(),
-        Some(s) => match serde_json::from_str(s) {
-            Ok(m) => m,
-            Err(_) => return env, // let Config report it
-        },
-    };
-    for (name, v) in stored {
-        map.retain(|k, _| !k.eq_ignore_ascii_case(name));
-        map.insert(name.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
-    }
-    Some(Value::Object(map).to_string())
-}
-
 impl StoredConfig {
-    /// The configuration lookup: this stored configuration laid over `env`.
+    /// Settings lookup: stored settings replace environment variables.
     pub fn overlay<'a>(
         &'a self,
         env: impl Fn(&str) -> Option<String> + 'a,
     ) -> impl Fn(&str) -> Option<String> + 'a {
-        let ssh_keys = merge_json(env("SSH_KEYS"), &self.accounts);
-        let public = merge_json(env("PUBLIC_BUCKETS"), &self.public_buckets);
-        move |k: &str| match k {
-            "SSH_KEYS" => ssh_keys.clone(),
-            "PUBLIC_BUCKETS" => public.clone(),
-            _ => self.settings.get(k).cloned().or_else(|| env(k)),
-        }
+        move |k: &str| self.settings.get(k).cloned().or_else(|| env(k))
     }
 
+    /// The Worker configuration: settings over `env`, plus the stored
+    /// accounts and public buckets.
     pub fn build(&self, env: impl Fn(&str) -> Option<String>) -> Result<Config> {
-        Config::from_lookup(self.overlay(env))
+        let accounts = self.accounts.iter().map(|(name, a)| AccountSpec {
+            name: name.clone(),
+            key_text: a.key.clone(),
+            secret: a.secret.clone(),
+            token: a.token.clone(),
+            buckets: a
+                .buckets
+                .iter()
+                .map(|b| BucketSpec {
+                    name: b.name.clone(),
+                    key_text: b.key.clone(),
+                })
+                .collect(),
+        });
+        let public = self
+            .public_buckets
+            .iter()
+            .map(|(name, p)| PublicBucket::new(name, &p.repo, p.ref_name.as_deref(), p.list))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Config::from_lookup(self.overlay(env))?
+            .with_accounts(accounts)
+            .with_public(public))
     }
 }
 
@@ -339,15 +385,6 @@ pub fn is_admin_request(req: &HttpRequest) -> bool {
     !sigv4
 }
 
-/// Whether the admin panel is enabled (`ADMIN`, on by default).
-pub fn enabled(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    !env("ADMIN").is_some_and(|v| {
-        ["off", "0", "false", "none"]
-            .iter()
-            .any(|o| v.trim().eq_ignore_ascii_case(o))
-    })
-}
-
 /// How long a Worker may use a loaded configuration before reloading it.
 pub fn config_ttl_ms(env: &dyn Fn(&str) -> Option<String>) -> u64 {
     env("ADMIN_CONFIG_TTL_SECS")
@@ -479,7 +516,27 @@ struct AccountUpdate {
     #[serde(default)]
     secret: Option<String>,
     #[serde(default)]
-    buckets: Vec<String>,
+    buckets: Vec<BucketUpdate>,
+    /// Generate a new account key here (replaces `key`).
+    #[serde(default)]
+    generate_key: bool,
+}
+
+/// A bucket in an update: a name, or `{"name", "key", "generate"}` where
+/// `key` follows the same rule as the account's secrets (absent or null
+/// keeps the deploy key the bucket of that name had, "" removes it, anything
+/// else sets it), and `generate: true` makes a new deploy key here.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BucketUpdate {
+    Name(String),
+    Full {
+        name: String,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        generate: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -539,19 +596,44 @@ fn hint(s: &str) -> String {
     format!("{head}…{tail}")
 }
 
-fn key_view(text: &str) -> Value {
+/// What identifies a stored private key: never the key itself.
+fn key_view(text: &str, generated: bool) -> Value {
     match crate::ssh::keys::parse_private_key(text) {
         Ok(k) => {
             let public = k.public_key();
             json!({
                 "set": true,
+                "generated": generated,
                 "algorithm": public.algorithm().as_str(),
                 "fingerprint": public.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
                 "public_key": public.to_openssh().ok(),
             })
         }
-        Err(e) => json!({"set": true, "error": e.msg}),
+        Err(e) => json!({"set": true, "generated": generated, "error": e.msg}),
     }
+}
+
+/// A new Ed25519 private key (OpenSSH format), generated in the Worker: the
+/// private half is stored and never handed out, only its public key.
+pub fn generate_key(comment: &str) -> Result<String> {
+    use ssh_key::private::{Ed25519Keypair, KeypairData};
+    let mut seed = [0u8; 32];
+    crate::util::fill_random(&mut seed)?;
+    let pair = Ed25519Keypair::from_seed(&seed);
+    seed.fill(0);
+    let key = ssh_key::PrivateKey::new(KeypairData::Ed25519(pair), comment)
+        .map_err(|e| err!(Internal, "generating a key: {e}"))?;
+    let pem = key
+        .to_openssh(ssh_key::LineEnding::LF)
+        .map_err(|e| err!(Internal, "generating a key: {e}"))?;
+    Ok(pem.trim().to_string())
+}
+
+/// A key generated by a configuration change, for the response.
+struct Generated {
+    account: String,
+    bucket: Option<String>,
+    key: String,
 }
 
 impl Api<'_> {
@@ -749,20 +831,17 @@ impl Api<'_> {
                 (
                     name.clone(),
                     json!({
-                        "key": a.key.as_deref().map(key_view),
+                        "key": a.key.as_deref().map(|k| key_view(k, a.key_generated)),
                         "token": a.token.as_deref().map(|t| json!({"set": true, "hint": hint(t)})),
                         "secret": a.secret.as_ref().map(|_| json!({"set": true})),
-                        "buckets": a.buckets,
+                        "buckets": a.buckets.iter().map(|b| json!({
+                            "name": b.name,
+                            "key": b.key.as_deref().map(|k| key_view(k, b.generated)),
+                        })).collect::<Vec<_>>(),
                     }),
                 )
             })
             .collect();
-        let names = |var: &str| -> Vec<String> {
-            env(var)
-                .and_then(|j| serde_json::from_str::<Map<String, Value>>(&j).ok())
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default()
-        };
         let env_settings: Map<String, Value> = SETTING_KEYS
             .iter()
             .filter_map(|k| env(k).map(|v| (k.to_string(), Value::String(v))))
@@ -776,11 +855,7 @@ impl Api<'_> {
                 "public_buckets": stored.public_buckets,
                 "settings": stored.settings,
                 "setting_keys": SETTING_KEYS,
-                "env": {
-                    "accounts": names("SSH_KEYS"),
-                    "public_buckets": names("PUBLIC_BUCKETS"),
-                    "settings": env_settings,
-                },
+                "env": {"settings": env_settings},
                 "error": effective.err().map(|e| e.msg),
                 "username": creds.username,
             }),
@@ -800,22 +875,39 @@ impl Api<'_> {
                 ),
             ));
         }
-        let mut next = apply_update(&current, u)?;
+        let (mut next, generated) = apply_update(&current, u)?;
         next.build(self.env)?;
         next.version = current.version + 1;
         save(self.store, K_CONFIG, &next)?;
         let mut r = self.config_view()?;
+        if !generated.is_empty() {
+            // The public halves of the keys made by this change, to add on GitHub.
+            let mut v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+            v["generated"] = generated
+                .iter()
+                .map(|g| {
+                    let mut k = key_view(&g.key, true);
+                    k["account"] = json!(g.account);
+                    k["bucket"] = json!(g.bucket);
+                    k
+                })
+                .collect();
+            r.body = v.to_string().into_bytes();
+        }
         r.headers.push((H_VERSION.into(), next.version.to_string()));
         Ok(r)
     }
 }
 
 /// Apply a configuration change: validate names, keep or replace secrets.
-fn apply_update(current: &StoredConfig, u: ConfigUpdate) -> Result<StoredConfig> {
+/// Apply a configuration change: validate names, keep, replace or generate
+/// keys and secrets. Returns the new configuration and the keys generated.
+fn apply_update(current: &StoredConfig, u: ConfigUpdate) -> Result<(StoredConfig, Vec<Generated>)> {
     let mut next = StoredConfig {
         version: current.version,
         ..Default::default()
     };
+    let mut generated = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (name, a) in u.accounts {
         let name = name.trim().to_string();
@@ -846,29 +938,106 @@ fn apply_update(current: &StoredConfig, u: ConfigUpdate) -> Result<StoredConfig>
             Some(v) if v.trim().is_empty() => None,
             Some(v) => Some(v),
         };
-        let key = pick(a.key, old.key).map(|k| k.trim().replace("\r\n", "\n"));
-        if let Some(k) = &key {
-            crate::ssh::keys::parse_private_key(k)
-                .map_err(|e| err!(Invalid, "account '{name}': {}", e.msg))?;
-        }
+        let check_key = |k: Option<String>, what: &str| -> Result<Option<String>> {
+            let k = k.map(|k| k.trim().replace("\r\n", "\n"));
+            if let Some(k) = &k {
+                crate::ssh::keys::parse_private_key(k)
+                    .map_err(|e| err!(Invalid, "account '{name}', {what}: {}", e.msg))?;
+            }
+            Ok(k)
+        };
+        // A key is "generated" when it was made here; replacing it with an
+        // uploaded one clears that, keeping it keeps it.
+        let (key, key_generated) = if a.generate_key {
+            let k = generate_key(&format!("github2s3 {name}"))?;
+            generated.push(Generated {
+                account: name.clone(),
+                bucket: None,
+                key: k.clone(),
+            });
+            (Some(k), true)
+        } else {
+            let uploaded = a.key.is_some();
+            let k = check_key(pick(a.key, old.key), "SSH key")?;
+            let gen = k.is_some() && !uploaded && old.key_generated;
+            (k, gen)
+        };
         let token = pick(a.token, old.token).map(|t| t.trim().to_string());
         let secret = pick(a.secret, old.secret);
-        if key.is_none() && (token.is_none() || secret.is_none()) {
-            bail!(
-                Invalid,
-                "account '{name}' needs an SSH private key, or a GitHub token and a secret access key"
-            );
-        }
-        let mut buckets: Vec<String> = Vec::new();
-        for b in a.buckets.iter().map(|b| b.trim()).filter(|b| !b.is_empty()) {
-            if !valid_name(b, 100) {
+        let mut buckets: Vec<StoredBucket> = Vec::new();
+        for b in a.buckets {
+            let (bname, bkey, gen) = match b {
+                BucketUpdate::Name(n) => (n, None, false),
+                BucketUpdate::Full {
+                    name,
+                    key,
+                    generate,
+                } => (name, key, generate),
+            };
+            let bname = bname.trim().to_string();
+            if bname.is_empty() {
+                continue;
+            }
+            if !valid_name(&bname, 100) {
                 bail!(
                     Invalid,
-                    "account '{name}': '{b}' is not a valid repository name"
+                    "account '{name}': '{bname}' is not a valid repository name"
                 );
             }
-            if !buckets.iter().any(|x| x.eq_ignore_ascii_case(b)) {
-                buckets.push(b.to_string());
+            if buckets.iter().any(|x| x.name.eq_ignore_ascii_case(&bname)) {
+                bail!(
+                    Invalid,
+                    "account '{name}': bucket '{bname}' is listed twice"
+                );
+            }
+            let old_bucket = old
+                .buckets
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case(&bname));
+            let (key, was_generated) = if gen {
+                let k = generate_key(&format!("github2s3 {name}/{bname}"))?;
+                generated.push(Generated {
+                    account: name.clone(),
+                    bucket: Some(bname.clone()),
+                    key: k.clone(),
+                });
+                (Some(k), true)
+            } else {
+                let uploaded = bkey.is_some();
+                let what = format!("deploy key of '{bname}'");
+                let k = check_key(pick(bkey, old_bucket.and_then(|x| x.key.clone())), &what)?;
+                let g = k.is_some() && !uploaded && old_bucket.is_some_and(|x| x.generated);
+                (k, g)
+            };
+            buckets.push(StoredBucket {
+                name: bname,
+                key,
+                generated: was_generated,
+            });
+        }
+        // Clients need something to sign with that they hold (a key generated
+        // here never leaves the server), and every listed repository a way in.
+        let held_key = (key.is_some() && !key_generated)
+            || buckets.iter().any(|b| b.key.is_some() && !b.generated);
+        if secret.is_none() && !held_key {
+            bail!(
+                Invalid,
+                "account '{name}' needs a secret access key, or an SSH key you hold: clients sign with one of them (keys generated here never leave the server)"
+            );
+        }
+        if key.is_none() && token.is_none() {
+            if let Some(b) = buckets.iter().find(|b| b.key.is_none()) {
+                bail!(
+                    Invalid,
+                    "account '{name}': bucket '{}' needs a deploy key (or the account an SSH key or a token)",
+                    b.name
+                );
+            }
+            if buckets.is_empty() {
+                bail!(
+                    Invalid,
+                    "account '{name}' needs an SSH key, a token or buckets with deploy keys"
+                );
             }
         }
         next.accounts.insert(
@@ -878,6 +1047,7 @@ fn apply_update(current: &StoredConfig, u: ConfigUpdate) -> Result<StoredConfig>
                 token,
                 secret,
                 buckets,
+                key_generated,
             },
         );
     }
@@ -905,7 +1075,7 @@ fn apply_update(current: &StoredConfig, u: ConfigUpdate) -> Result<StoredConfig>
             next.settings.insert(k, v.to_string());
         }
     }
-    Ok(next)
+    Ok((next, generated))
 }
 
 #[cfg(test)]
@@ -1131,10 +1301,10 @@ Q+8u4Wyj1R+b1J8dW0HEAAAADnRlc3RAZ2l0aHViMnMzAQIDBAUGBw==
 
     #[test]
     fn config_updates() {
-        let t = T::new(&[(
-            "SSH_KEYS",
-            r#"{"bob": "KEY", "Carol": {"token": "t", "secret": "s"}}"#,
-        )]);
+        let t = T::new(&[
+            ("COMMIT_NAME", "env-bot"),
+            ("SSH_KEYS", r#"{"ignored": "KEY"}"#),
+        ]);
         let (_, v) = t.call(
             "POST",
             "setup",
@@ -1143,17 +1313,24 @@ Q+8u4Wyj1R+b1J8dW0HEAAAADnRlc3RAZ2l0aHViMnMzAQIDBAUGBw==
         );
         let tok = v["token"].as_str().unwrap().to_string();
         let put = |body: Value| t.call("PUT", "config", Some(&tok), body);
+        let accounts = |a: Value| put(json!({"version": 0, "accounts": a})).0;
 
-        // A token-only account needs a secret.
-        let (s, v) = put(json!({"version": 0, "accounts": {"alice": {"token": "ghp_x"}}}));
-        assert_eq!(s, 400, "{v}");
-        // Bad key, bad names and unknown settings are refused.
+        // Clients need something to sign with; every bucket a way into GitHub.
+        assert_eq!(accounts(json!({"alice": {"token": "ghp_x"}})), 400);
         assert_eq!(
-            put(json!({"version": 0, "accounts": {"alice": {"key": "junk"}}})).0,
+            accounts(json!({"alice": {"secret": "s", "buckets": ["data"]}})),
             400
         );
+        assert_eq!(accounts(json!({"alice": {"secret": "s"}})), 400);
+        // Bad keys, names and settings are refused.
+        assert_eq!(accounts(json!({"alice": {"key": "junk"}})), 400);
         assert_eq!(
-            put(json!({"version": 0, "accounts": {"a/b": {"key": ED25519}}})).0,
+            accounts(json!({"alice": {"buckets": [{"name": "data", "key": "junk"}]}})),
+            400
+        );
+        assert_eq!(accounts(json!({"a/b": {"key": ED25519}})), 400);
+        assert_eq!(
+            accounts(json!({"alice": {"key": ED25519, "buckets": ["x", "X"]}})),
             400
         );
         assert_eq!(
@@ -1172,11 +1349,13 @@ Q+8u4Wyj1R+b1J8dW0HEAAAADnRlc3RAZ2l0aHViMnMzAQIDBAUGBw==
         let (s, v) = put(json!({
             "version": 0,
             "accounts": {
-                "alice": {"key": ED25519, "token": "github_pat_0123456789abcdef", "buckets": ["data", " data ", "", "more"]},
+                "alice": {"key": ED25519, "token": "github_pat_0123456789abcdef", "buckets": ["data", " more ", ""]},
                 "carol": {"token": "ghp_carol_token_xyz", "secret": "carol-secret", "buckets": ["store"]},
+                // Deploy keys only: one per repository, nothing account-wide.
+                "erin": {"buckets": [{"name": "one", "key": ED25519}]},
             },
             "public_buckets": {"Photos": {"repo": "alice/photos", "ref": "gh-pages", "list": true}},
-            "settings": {"RESTRICT_BUCKETS": "1", "HEAD_CACHE_MS": " ", "COMMIT_NAME": "bot"},
+            "settings": {"RESTRICT_BUCKETS": "1", "HEAD_CACHE_MS": " "},
         }));
         assert_eq!(s, 200, "{v}");
         assert_eq!(v["version"], 1);
@@ -1193,36 +1372,43 @@ Q+8u4Wyj1R+b1J8dW0HEAAAADnRlc3RAZ2l0aHViMnMzAQIDBAUGBw==
             .unwrap()
             .starts_with("ssh-ed25519 AAAA"));
         assert_eq!(v["accounts"]["alice"]["token"]["hint"], "gith…cdef");
-        assert_eq!(v["accounts"]["alice"]["buckets"], json!(["data", "more"]));
         assert_eq!(
-            v["settings"],
-            json!({"RESTRICT_BUCKETS": "1", "COMMIT_NAME": "bot"})
+            v["accounts"]["alice"]["buckets"],
+            json!([{"name": "data", "key": null}, {"name": "more", "key": null}])
         );
-        assert_eq!(v["env"]["accounts"], json!(["Carol", "bob"]));
+        assert_eq!(
+            v["accounts"]["erin"]["buckets"][0]["key"]["algorithm"],
+            "ssh-ed25519"
+        );
+        assert_eq!(v["settings"], json!({"RESTRICT_BUCKETS": "1"}));
+        assert_eq!(v["env"], json!({"settings": {"COMMIT_NAME": "env-bot"}}));
         assert!(v["error"].is_null());
 
         // A stale version is refused.
         assert_eq!(put(json!({"version": 0})).0, 409);
 
-        // The stored config, laid over the environment.
+        // The Worker configuration: stored accounts only (SSH_KEYS is not read).
         let stored = stored_config(&t.store).unwrap();
         let env = |k: &str| t.env.get(k).cloned();
         let cfg = stored.build(env).unwrap();
-        assert_eq!(cfg.account("bob").unwrap().key_text.as_deref(), Some("KEY"));
-        // The stored "carol" replaced the environment's "Carol".
+        assert!(cfg.account("ignored").is_none());
         let carol = cfg.account("CAROL").unwrap();
         assert_eq!(carol.secret.as_deref(), Some("carol-secret"));
-        assert_eq!(carol.buckets, vec!["store".to_string()]);
-        assert!(cfg.restrict_buckets && cfg.commit_name == "bot");
+        assert_eq!(carol.bucket_names(), vec!["store".to_string()]);
+        assert!(cfg.restrict_buckets && cfg.commit_name == "env-bot");
         assert!(cfg.bucket_allowed("alice", "more") && !cfg.bucket_allowed("alice", "other"));
         assert!(cfg.public_bucket("photos").unwrap().list);
+        let erin = cfg.account("erin").unwrap();
+        assert!(erin.key_for("one").is_some() && erin.key_for("two").is_none());
 
-        // Unchanged secrets are kept (null / absent), "" removes one, `from` renames.
+        // Unchanged secrets and deploy keys are kept (null / absent), ""
+        // removes one, `from` renames.
         let (s, v) = put(json!({
             "version": 1,
             "accounts": {
                 "alice2": {"from": "alice", "token": "", "buckets": ["data"]},
                 "carol": {"secret": null, "buckets": []},
+                "erin": {"buckets": ["one", {"name": "two", "key": ED25519}]},
             },
         }));
         assert_eq!(s, 200, "{v}");
@@ -1236,11 +1422,106 @@ Q+8u4Wyj1R+b1J8dW0HEAAAADnRlc3RAZ2l0aHViMnMzAQIDBAUGBw==
         );
         assert!(!stored.accounts.contains_key("alice"));
         assert!(stored.settings.is_empty() && stored.public_buckets.is_empty());
-        // Removing the key of a key-only account is refused.
+        let e = &stored.accounts["erin"].buckets;
+        assert!(e[0].key.is_some() && e[1].key.is_some());
+        // Removing the only way into a bucket is refused.
         assert_eq!(
             put(json!({"version": 2, "accounts": {"alice2": {"key": ""}}})).0,
             400
         );
+        assert_eq!(
+            put(json!({"version": 2, "accounts": {"erin": {"buckets": [{"name": "one", "key": ""}, "two"]}}})).0,
+            400
+        );
+    }
+
+    #[test]
+    fn generated_keys() {
+        let t = T::new(&[]);
+        let (_, v) = t.call(
+            "POST",
+            "setup",
+            None,
+            json!({"username": "admin", "password": "password1"}),
+        );
+        let tok = v["token"].as_str().unwrap().to_string();
+        let put = |body: Value| t.call("PUT", "config", Some(&tok), body);
+
+        // Nobody holds a generated key: without a secret, clients could not sign.
+        let (s, v) = put(json!({"version": 0, "accounts": {
+            "erin": {"buckets": [{"name": "one", "generate": true}]}}}));
+        assert_eq!(s, 400, "{v}");
+
+        let (s, v) = put(json!({"version": 0, "accounts": {"erin": {
+            "secret": "s", "generate_key": true,
+            "buckets": [{"name": "one", "generate": true}, "two"]}}}));
+        assert_eq!(s, 200, "{v}");
+        // The response hands out the public halves only.
+        assert!(!v.to_string().contains("PRIVATE KEY"));
+        let g = v["generated"].as_array().unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!(
+            (&g[0]["account"], &g[0]["bucket"]),
+            (&json!("erin"), &Value::Null)
+        );
+        assert_eq!(g[1]["bucket"], "one");
+        let deploy_pub = g[1]["public_key"].as_str().unwrap().to_string();
+        assert!(
+            deploy_pub.starts_with("ssh-ed25519 AAAA")
+                && deploy_pub.ends_with("github2s3 erin/one")
+        );
+        let erin = &v["accounts"]["erin"];
+        assert_eq!(erin["key"]["generated"], true);
+        assert_eq!(erin["buckets"][0]["key"]["generated"], true);
+        assert_eq!(erin["buckets"][0]["key"]["public_key"], deploy_pub.as_str());
+
+        // The stored private key is a usable OpenSSH key matching that public key.
+        let stored = stored_config(&t.store).unwrap();
+        let one = stored.accounts["erin"].buckets[0].key.clone().unwrap();
+        let parsed = crate::ssh::keys::parse_private_key(&one).unwrap();
+        assert_eq!(parsed.public_key().to_openssh().unwrap(), deploy_pub);
+        let cfg = stored.build(|_| None).unwrap();
+        let a = cfg.account("erin").unwrap();
+        assert_eq!(a.key_for("one"), Some(one.as_str()));
+        assert_eq!(a.key_for("two"), stored.accounts["erin"].key.as_deref());
+
+        // Kept (with its flag) by later saves, never regenerated by them.
+        let (s, v) =
+            put(json!({"version": 1, "accounts": {"erin": {"buckets": [{"name": "one"}, "two"]}}}));
+        assert_eq!(s, 200, "{v}");
+        assert!(v.get("generated").is_none());
+        let stored = stored_config(&t.store).unwrap();
+        let b = &stored.accounts["erin"].buckets[0];
+        assert!(b.generated && b.key.as_deref() == Some(one.as_str()));
+        assert!(stored.accounts["erin"].key_generated);
+
+        // Regenerating makes a new key; uploading one clears the flag.
+        let (_, v) = put(json!({"version": 2, "accounts": {"erin": {"secret": null,
+            "buckets": [{"name": "one", "generate": true}, "two"]}}}));
+        assert_ne!(v["generated"][0]["public_key"], deploy_pub.as_str());
+        let (s, v) = put(
+            json!({"version": 3, "accounts": {"erin": {"buckets": [{"name": "one", "key": ED25519}, "two"]}}}),
+        );
+        assert_eq!(s, 200, "{v}");
+        let stored = stored_config(&t.store).unwrap();
+        assert!(!stored.accounts["erin"].buckets[0].generated);
+        // With an uploaded key to sign with, the secret is no longer required.
+        let (s, v) = put(json!({"version": 4, "accounts": {"erin": {"secret": "",
+            "buckets": [{"name": "one"}, "two"]}}}));
+        assert_eq!(s, 200, "{v}");
+    }
+
+    #[test]
+    fn reads_the_first_stored_format() {
+        let old =
+            r#"{"version": 3, "accounts": {"bob": {"key": "K", "buckets": ["data", "more"]}}}"#;
+        let c: StoredConfig = serde_json::from_str(old).unwrap();
+        let b = &c.accounts["bob"].buckets;
+        assert_eq!((b[0].name.as_str(), b[0].key.as_deref()), ("data", None));
+        assert_eq!(b[1].name, "more");
+        let again: StoredConfig =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(again, c);
     }
 
     #[test]
@@ -1272,10 +1553,6 @@ Q+8u4Wyj1R+b1J8dW0HEAAAADnRlc3RAZ2l0aHViMnMzAQIDBAUGBw==
         )));
         assert!(!is_admin_request(&req("/bucket/key", None, "")));
         let none = |_: &str| -> Option<String> { None };
-        assert!(enabled(&none));
-        assert!(!enabled(
-            &|k: &str| (k == "ADMIN").then(|| "off".to_string())
-        ));
         let mut r = req("/__admin/status", None, "");
         r.headers
             .push(("origin".into(), "https://me.github.io".into()));

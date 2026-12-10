@@ -1,28 +1,12 @@
 # Copy to terraform.tfvars (git-ignored) and fill in.
 account_id = "0123456789abcdef0123456789abcdef"
 
-# Accounts can be managed here, or in the admin panel (web/, /__admin/*),
-# or both (a panel account replaces one of the same name defined here).
+# Accounts (Access Key ID, SSH keys / deploy keys, PAT, secret, buckets) and
+# public buckets are managed in the admin panel (web/, /__admin/*).
 
-# Recommended with the admin panel: needed for its first-time setup, and to
-# reset forgotten admin credentials.
-# admin_setup_token = "<a long random string>"
-
-# GitHub account (S3 Access Key ID) -> private key that can push to its repos.
-ssh_key_files = {
-  "my-github-user" = "~/.ssh/github2s3_ed25519"
-}
-
-# Repositories listed by ListBuckets (GUI clients start from this list).
-buckets = {
-  "my-github-user" = ["my-repo"]
-}
-
-# Optional GitHub tokens: git over HTTPS (no SSH crypto in wasm) and raw
-# downloads from private repositories.
-# github_tokens = {
-#   "my-github-user" = "github_pat_..."
-# }
+# Recommended: needed for the admin panel's first-time setup, and to reset
+# forgotten admin credentials.
+admin_setup_token = "<a long random string, e.g. openssl rand -hex 24>"
 
 # settings = {
 #   SSH_HOST         = "github.com"
@@ -33,10 +17,8 @@ buckets = {
 #   COMMIT_NAME      = "github2s3"
 #   COMMIT_EMAIL     = "github2s3@users.noreply.github.com"
 #   CORS_ALLOW_ORIGIN = "*"        # default; "off" disables CORS
-#   PUBLIC_BUCKETS   = "{\"photos\": \"my-github-user/my-repo\"}"   # anonymous reads
-#   RESTRICT_BUCKETS = "1"          # accounts may only use their `buckets`
+#   RESTRICT_BUCKETS = "1"          # accounts may only use their buckets (the panel can override it)
 #   ADMIN_ORIGINS    = "https://my-github-user.github.io"   # who may call the admin API (default *)
-#   # ADMIN          = "off"        # disable the admin panel
 # }
 
 # Recommended: the edge blob cache only works on a custom domain.

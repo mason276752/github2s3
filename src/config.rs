@@ -1,51 +1,69 @@
-//! Worker configuration, read from environment variables / secrets.
+//! Worker configuration: settings from environment variables (or the admin
+//! panel's overrides), accounts and public buckets from the admin panel.
 
 use crate::error::Result;
 use crate::repo::RefSpec;
 use crate::{bail, err};
-use serde::Deserialize;
 use std::collections::HashMap;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AccountJson {
-    Key(String),
-    Full {
-        #[serde(default)]
-        key: Option<String>,
-        #[serde(default)]
-        secret: Option<String>,
-        #[serde(default)]
-        buckets: Vec<String>,
-        #[serde(default)]
-        token: Option<String>,
-    },
+/// A repository an account lists, optionally with its own deploy key.
+#[derive(Clone, Debug, Default)]
+pub struct BucketSpec {
+    pub name: String,
+    /// OpenSSH private key used for this repository only (a GitHub deploy
+    /// key is bound to one repository).
+    pub key_text: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct AccountSpec {
     pub name: String,
-    /// OpenSSH private key (SSH transport, and the default S3 secret).
+    /// OpenSSH private key for every repository without its own deploy key
+    /// (e.g. a key on a bot account). Also accepted as the S3 secret.
     pub key_text: Option<String>,
-    /// Optional extra secret accepted in addition to the private key forms.
+    /// S3 secret access key accepted for every bucket of the account.
     pub secret: Option<String>,
-    /// Repositories returned by ListBuckets (git cannot enumerate them).
-    pub buckets: Vec<String>,
+    /// Repositories returned by ListBuckets (git cannot enumerate them),
+    /// each with an optional deploy key.
+    pub buckets: Vec<BucketSpec>,
     /// GitHub token: git over HTTPS (no SSH crypto in wasm) and raw
     /// downloads from private repositories.
     pub token: Option<String>,
 }
 
 impl AccountSpec {
-    pub fn secret_candidates(&self) -> Vec<String> {
-        let mut v = match &self.key_text {
-            Some(k) => crate::ssh::keys::secret_forms(k),
-            None => Vec::new(),
-        };
-        if let Some(s) = &self.secret {
-            v.push(s.clone());
+    fn bucket(&self, name: &str) -> Option<&BucketSpec> {
+        self.buckets
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The S3 secrets accepted for a request to `bucket` (`None`: requests
+    /// that address no bucket, such as ListBuckets). A deploy key only
+    /// opens its own bucket, never the account's other ones.
+    pub fn secret_candidates(&self, bucket: Option<&str>) -> Vec<String> {
+        let mut keys: Vec<&str> = self.key_text.iter().map(String::as_str).collect();
+        match bucket {
+            Some(b) => keys.extend(self.bucket(b).and_then(|b| b.key_text.as_deref())),
+            None => keys.extend(self.buckets.iter().filter_map(|b| b.key_text.as_deref())),
         }
+        let mut v: Vec<String> = keys
+            .into_iter()
+            .flat_map(crate::ssh::keys::secret_forms)
+            .collect();
+        v.extend(self.secret.iter().cloned());
         v
+    }
+
+    /// The SSH key for `repo`: its deploy key, else the account's key.
+    pub fn key_for(&self, repo: &str) -> Option<&str> {
+        self.bucket(repo)
+            .and_then(|b| b.key_text.as_deref())
+            .or(self.key_text.as_deref())
+    }
+
+    pub fn bucket_names(&self) -> Vec<String> {
+        self.buckets.iter().map(|b| b.name.clone()).collect()
     }
 }
 
@@ -70,19 +88,6 @@ pub struct PublicBucket {
     pub spec: RefSpec,
     /// Whether anonymous ListObjects is allowed.
     pub list: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PublicJson {
-    Short(String),
-    Full {
-        repo: String,
-        #[serde(rename = "ref", default)]
-        ref_name: Option<String>,
-        #[serde(default)]
-        list: bool,
-    },
 }
 
 pub struct Config {
@@ -150,41 +155,25 @@ fn valid_repo_part(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn parse_public(json: &str) -> Result<HashMap<String, PublicBucket>> {
-    let map: HashMap<String, PublicJson> = serde_json::from_str(json).map_err(|e| {
-        err!(
-            Config,
-            "PUBLIC_BUCKETS must be a JSON object of bucket -> \"owner/repo[@ref]\": {e}"
-        )
-    })?;
-    let mut out = HashMap::new();
-    for (name, v) in map {
-        let (repo_spec, ref_name, list) = match v {
-            PublicJson::Short(s) => match s.split_once('@') {
-                Some((r, f)) => (r.to_string(), Some(f.to_string()), false),
-                None => (s, None, false),
-            },
-            PublicJson::Full {
-                repo,
-                ref_name,
-                list,
-            } => (repo, ref_name, list),
-        };
-        let bucket = name.to_ascii_lowercase();
+impl PublicBucket {
+    /// A public bucket `name` reading `repo` ("owner/repo") at `ref_name`
+    /// (a branch or a full ref; `None`: the default branch).
+    pub fn new(name: &str, repo: &str, ref_name: Option<&str>, list: bool) -> Result<Self> {
+        let bucket = name.trim().to_ascii_lowercase();
         if !valid_repo_part(&bucket) {
-            bail!(Config, "PUBLIC_BUCKETS: invalid bucket name '{name}'");
+            bail!(Config, "public bucket: invalid bucket name '{name}'");
         }
-        let (owner, repo) = repo_spec
+        let (owner, repo_name) = repo
             .trim()
             .split_once('/')
             .filter(|(o, r)| valid_repo_part(o) && valid_repo_part(r))
             .ok_or_else(|| {
                 err!(
                     Config,
-                    "PUBLIC_BUCKETS: '{name}' must map to \"owner/repo\" (got '{repo_spec}')"
+                    "public bucket '{name}' must map to \"owner/repo\" (got '{repo}')"
                 )
             })?;
-        let spec = match ref_name.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        let spec = match ref_name.map(str::trim).filter(|r| !r.is_empty()) {
             None => RefSpec::Default,
             Some(r) => {
                 let full = if r.starts_with("refs/") {
@@ -193,22 +182,18 @@ fn parse_public(json: &str) -> Result<HashMap<String, PublicBucket>> {
                     format!("refs/heads/{r}")
                 };
                 crate::refname::validate_ref(&full)
-                    .map_err(|e| err!(Config, "PUBLIC_BUCKETS: '{name}': {}", e.msg))?;
+                    .map_err(|e| err!(Config, "public bucket '{name}': {}", e.msg))?;
                 RefSpec::Ref(full)
             }
         };
-        out.insert(
-            bucket.clone(),
-            PublicBucket {
-                name: bucket,
-                owner: owner.to_ascii_lowercase(),
-                repo: repo.to_ascii_lowercase(),
-                spec,
-                list,
-            },
-        );
+        Ok(PublicBucket {
+            name: bucket,
+            owner: owner.to_ascii_lowercase(),
+            repo: repo_name.to_ascii_lowercase(),
+            spec,
+            list,
+        })
     }
-    Ok(out)
 }
 
 impl Config {
@@ -218,50 +203,6 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let mut accounts = HashMap::new();
-        if let Some(json) = get("SSH_KEYS") {
-            let map: HashMap<String, AccountJson> = serde_json::from_str(&json).map_err(|e| {
-                err!(
-                    Config,
-                    "SSH_KEYS must be a JSON object of account -> private key: {e}"
-                )
-            })?;
-            for (name, a) in map {
-                let spec = match a {
-                    AccountJson::Key(key) => AccountSpec {
-                        name: name.clone(),
-                        key_text: Some(key),
-                        secret: None,
-                        buckets: vec![],
-                        token: None,
-                    },
-                    AccountJson::Full {
-                        key,
-                        secret,
-                        buckets,
-                        token,
-                    } => {
-                        let nonempty = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
-                        let (key, secret, token) =
-                            (nonempty(key), nonempty(secret), nonempty(token));
-                        if key.is_none() && (secret.is_none() || token.is_none()) {
-                            bail!(
-                                Config,
-                                "SSH_KEYS: account '{name}' needs a \"key\", or a \"token\" and a \"secret\""
-                            );
-                        }
-                        AccountSpec {
-                            name: name.clone(),
-                            key_text: key,
-                            secret,
-                            buckets,
-                            token,
-                        }
-                    }
-                };
-                accounts.insert(name.to_ascii_lowercase(), spec);
-            }
-        }
         let fingerprints = match get("SSH_HOST_FINGERPRINTS") {
             Some(v) if v == "*" => vec![],
             Some(v) => v
@@ -333,10 +274,6 @@ impl Config {
             Some(v) if v == "auto" || v == "on" || v == "true" => true,
             Some(v) => bail!(Config, "PACK_COMPRESSION must be none or auto (got '{v}')"),
         };
-        let public = match get("PUBLIC_BUCKETS") {
-            Some(json) => parse_public(&json)?,
-            None => HashMap::new(),
-        };
         let api_blob_min = match get("API_BLOB_MIN_BYTES") {
             Some(v) if off(&v) => None,
             Some(v) => Some(
@@ -351,8 +288,8 @@ impl Config {
             api_blob_min,
             bench: get("BENCH_ENDPOINT").is_some_and(|v| v == "1" || v == "true"),
             restrict_buckets: get("RESTRICT_BUCKETS").is_some_and(|v| v == "1" || v == "true"),
-            accounts,
-            public,
+            accounts: HashMap::new(),
+            public: HashMap::new(),
             ssh_port: num("SSH_PORT", 22)? as u16,
             ssh_user: get("SSH_USER").unwrap_or_else(|| "git".into()),
             host_fingerprints: fingerprints,
@@ -406,6 +343,20 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Set the accounts (access key ids are case-insensitive).
+    pub fn with_accounts(mut self, accounts: impl IntoIterator<Item = AccountSpec>) -> Self {
+        self.accounts = accounts
+            .into_iter()
+            .map(|a| (a.name.to_ascii_lowercase(), a))
+            .collect();
+        self
+    }
+
+    pub fn with_public(mut self, public: impl IntoIterator<Item = PublicBucket>) -> Self {
+        self.public = public.into_iter().map(|p| (p.name.clone(), p)).collect();
+        self
+    }
+
     /// Look up an account by access key id (GitHub names are case-insensitive).
     pub fn account(&self, access_key: &str) -> Option<&AccountSpec> {
         self.accounts.get(&access_key.to_ascii_lowercase())
@@ -418,7 +369,7 @@ impl Config {
             return true;
         }
         self.account(account)
-            .is_some_and(|a| a.buckets.iter().any(|b| b.eq_ignore_ascii_case(bucket)))
+            .is_some_and(|a| a.bucket(bucket).is_some())
     }
 
     /// A bucket open to anonymous reads, by its public name.
@@ -479,41 +430,89 @@ mod tests {
         assert!(cfg(&[("GIT_TRANSPORT", "https"), ("GIT_HTTP_BASE", "off")]).is_err());
     }
 
+    fn account(
+        name: &str,
+        key: Option<&str>,
+        secret: Option<&str>,
+        buckets: &[(&str, Option<&str>)],
+    ) -> AccountSpec {
+        AccountSpec {
+            name: name.into(),
+            key_text: key.map(String::from),
+            secret: secret.map(String::from),
+            buckets: buckets
+                .iter()
+                .map(|(n, k)| BucketSpec {
+                    name: n.to_string(),
+                    key_text: k.map(String::from),
+                })
+                .collect(),
+            token: None,
+        }
+    }
+
     #[test]
     fn accounts() {
-        let c = cfg(&[(
-            "SSH_KEYS",
-            r#"{"Alice": {"token": "t", "secret": "s"}, "bob": "KEY"}"#,
-        )])
-        .unwrap();
+        let c = cfg(&[]).unwrap().with_accounts([
+            account("Alice", None, Some("s"), &[]),
+            account("bob", Some("KEY"), None, &[]),
+        ]);
         let a = c.account("alice").unwrap();
-        assert!(a.key_text.is_none() && a.token.as_deref() == Some("t"));
-        assert_eq!(a.secret_candidates(), vec!["s".to_string()]);
-        assert_eq!(c.account("BOB").unwrap().key_text.as_deref(), Some("KEY"));
+        assert_eq!(a.secret_candidates(None), vec!["s".to_string()]);
+        assert_eq!(c.account("BOB").unwrap().key_for("any"), Some("KEY"));
         assert!(c.bucket_allowed("bob", "anything"));
-        let c = cfg(&[
-            (
-                "SSH_KEYS",
-                r#"{"alice": {"key": "K", "buckets": ["Data"]}, "bob": "K"}"#,
-            ),
-            ("RESTRICT_BUCKETS", "1"),
-        ])
-        .unwrap();
+        let c = cfg(&[("RESTRICT_BUCKETS", "1")]).unwrap().with_accounts([
+            account("alice", Some("K"), None, &[("Data", None)]),
+            account("bob", Some("K"), None, &[]),
+        ]);
         assert!(c.bucket_allowed("ALICE", "data"));
         assert!(!c.bucket_allowed("alice", "other"));
         assert!(!c.bucket_allowed("bob", "data"));
         assert!(!c.bucket_allowed("mallory", "data"));
-        assert!(cfg(&[("SSH_KEYS", r#"{"x": {"token": "t"}}"#)]).is_err());
+    }
+
+    #[test]
+    fn deploy_keys() {
+        // One deploy key per repository, an account secret for all of them.
+        let a = account(
+            "carol",
+            None,
+            Some("S"),
+            &[("one", Some("K1")), ("Two", Some("K2")), ("three", None)],
+        );
+        assert_eq!(a.key_for("ONE"), Some("K1"));
+        assert_eq!(a.key_for("two"), Some("K2"));
+        assert_eq!(a.key_for("three"), None);
+        let one = a.secret_candidates(Some("one"));
+        assert!(one.contains(&"K1".to_string()) && one.contains(&"S".to_string()));
+        // A deploy key never opens another bucket.
+        assert!(!one.contains(&"K2".to_string()));
+        assert!(!a
+            .secret_candidates(Some("three"))
+            .contains(&"K1".to_string()));
+        // Requests without a bucket (ListBuckets) accept any of them.
+        let all = a.secret_candidates(None);
+        assert!(all.contains(&"K1".to_string()) && all.contains(&"K2".to_string()));
+        // An account key reaches the repositories without their own key.
+        let b = account(
+            "dave",
+            Some("AK"),
+            None,
+            &[("one", Some("K1")), ("two", None)],
+        );
+        assert_eq!(b.key_for("one"), Some("K1"));
+        assert_eq!(b.key_for("two"), Some("AK"));
+        assert_eq!(b.key_for("unlisted"), Some("AK"));
+        assert!(b.secret_candidates(Some("one")).contains(&"AK".to_string()));
     }
 
     #[test]
     fn public_buckets() {
-        let c = cfg(&[(
-            "PUBLIC_BUCKETS",
-            r#"{"Photos": "alice/photos", "assets": "alice/site@refs/data/assets",
-                "docs": {"repo": "bob/docs", "ref": "gh-pages", "list": true}}"#,
-        )])
-        .unwrap();
+        let c = cfg(&[]).unwrap().with_public([
+            PublicBucket::new("Photos", "alice/photos", None, false).unwrap(),
+            PublicBucket::new("assets", "alice/site", Some("refs/data/assets"), false).unwrap(),
+            PublicBucket::new("docs", "bob/docs", Some("gh-pages"), true).unwrap(),
+        ]);
         let p = c.public_bucket("photos").unwrap();
         assert_eq!((p.owner.as_str(), p.repo.as_str()), ("alice", "photos"));
         assert_eq!(p.spec, RefSpec::Default);
@@ -526,7 +525,8 @@ mod tests {
         assert_eq!(d.spec, RefSpec::Ref("refs/heads/gh-pages".into()));
         assert!(d.list);
         assert!(c.public_bucket("nope").is_none());
-        assert!(cfg(&[("PUBLIC_BUCKETS", r#"{"x": "no-slash"}"#)]).is_err());
-        assert!(cfg(&[("PUBLIC_BUCKETS", r#"{"x": "a/b@bad..ref"}"#)]).is_err());
+        assert!(PublicBucket::new("x", "no-slash", None, false).is_err());
+        assert!(PublicBucket::new("x", "a/b", Some("bad..ref"), false).is_err());
+        assert!(PublicBucket::new("a/b", "a/b", None, false).is_err());
     }
 }

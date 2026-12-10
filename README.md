@@ -10,13 +10,13 @@ otherwise over **SSH** (Workers TCP sockets); object bodies come from `raw.githu
 | S3 parameter | Maps to |
 | --- | --- |
 | Access Key ID | GitHub user / organization (the repo owner) |
-| Secret Access Key | That account's SSH private key (or the configured `secret` of a token-only account) |
+| Secret Access Key | The account's Secret Access Key, or an SSH private key it uses (the account key, or a bucket's deploy key) |
 | Bucket | Repository name |
 | Region | A branch or any ref (created automatically on the first write if it does not exist) |
 
 ```
 S3 clients ──▶ Front Worker (every edge location)
-                 │  ├ routes by access key + bucket (unsigned GET/HEAD: by PUBLIC_BUCKETS)
+                 │  ├ routes by access key + bucket (unsigned GET/HEAD: by the public buckets)
                  │  └ GetObject bodies come from: the edge cache → raw.githubusercontent.com (addressed by
                  │    commit) → the Durable Object; the first two never pass through wasm
                  ▼
@@ -35,16 +35,20 @@ S3 clients ──▶ Front Worker (every edge location)
 * The **front Worker verifies signatures first** (a few HMACs): unknown keys, bad signatures and expired requests are
   rejected at the edge, without creating a Durable Object or parsing a private key. The Durable Object checks the
   signature again, along with the body.
-* By default, every `<account>/<repo>` the account's key (or token) can reach on GitHub is a bucket, and `buckets` is only
-  what ListBuckets shows. With `RESTRICT_BUCKETS=1`, `buckets` becomes an allowlist and other repos answer `403 AccessDenied`.
+* By default, every `<account>/<repo>` the account's key (or token) can reach on GitHub is a bucket, and an account's
+  buckets are only what ListBuckets shows. With `RESTRICT_BUCKETS=1`, they become an allowlist and other repos answer
+  `403 AccessDenied`.
+* A bucket's deploy key only signs requests for that bucket (and ListBuckets): it never opens the account's other buckets.
 * The fundamental limit is on GitHub's side: a deploy key bound to one repo, or a fine-grained PAT with only the repos needed.
-* Anonymous requests can only read the buckets in `PUBLIC_BUCKETS` (independent of `RESTRICT_BUCKETS`).
+* Anonymous requests can only read the public buckets set in the [admin panel](#admin-panel) (independent of `RESTRICT_BUCKETS`).
 
 ## One design point you need to know
 
 AWS SigV4 **never sends the Secret Access Key over the network**; the client only sends an HMAC signature computed from it.
-So the Worker must already hold each account's private key, both to (1) verify signatures and (2) SSH into GitHub with it.
-The keys are stored in the encrypted Worker secret `SSH_KEYS`; clients use **the same private key** as their Secret Access Key.
+So the Worker must already hold each account's private keys, both to (1) verify signatures and (2) SSH into GitHub with them.
+The keys are entered in the [admin panel](#admin-panel) and kept in its Durable Object storage; clients use **the same
+private key** as their Secret Access Key: the account key for any of its buckets, a bucket's deploy key for that bucket
+only. An account can also have a separate Secret Access Key (required for a token-only account).
 
 Any of these spellings is accepted as the Secret Access Key (they all refer to the same key):
 
@@ -119,17 +123,20 @@ in Workers Observability is exact. Enable it for debugging only (it burns CPU on
 
 ## Deployment
 
-First prepare an SSH key **without a passphrase** that can write to the target repositories:
+Deploy the Worker first, then add the accounts in the [admin panel](#admin-panel). For SSH, prepare keys **without a
+passphrase** that can write to the repositories:
 
-* One repo: Repo → Settings → Deploy keys → check **Allow write access** (a GitHub deploy key can only be attached to one repo)
-* Several repos: add it to the SSH keys of a (bot) account
+* Per repository: Repo → Settings → Deploy keys → check **Allow write access**. A GitHub deploy key can only be attached
+  to one repo, so in the panel each bucket can have its own deploy key. The panel can also **generate** it: the Worker
+  makes an Ed25519 key, keeps the private half, and shows the public key to copy into GitHub.
+* Several repos with one key: add it to the SSH keys of a (bot) account, and set it as the account's SSH key in the panel.
 
 An account can also have a **GitHub personal access token**: git then runs over HTTPS, and files of private repos can be
 downloaded from `raw.githubusercontent.com`. A **fine-grained PAT** is recommended: select only the repos it needs and
 grant **Contents: Read and write** (this covers git over HTTPS, raw downloads and the REST blob and tree calls). A classic
 PAT works too (scope `repo`, or `public_repo` for public repos only) but reaches every repo of the account. GitHub App
 installation tokens expire after an hour and are not refreshed here, so they cannot be used. When a PAT expires, replace
-it and redeploy (until then HTTPS and REST API calls fail and fall back to SSH).
+it in the admin panel (until then HTTPS and REST API calls fail and fall back to SSH).
 A token-only account needs no SSH key; its Secret Access Key is then the configured `secret`.
 
 > **Workers Paid** is recommended: SHA-1 (and, over SSH, encryption) still run in wasm, and MB-sized writes or multipart
@@ -150,7 +157,7 @@ export CLOUDFLARE_API_TOKEN=...
 
 # 2. Configure
 cp deploy/terraform/terraform.tfvars.example deploy/terraform/terraform.tfvars
-$EDITOR deploy/terraform/terraform.tfvars      # account_id, ssh_key_files, custom_domain …
+$EDITOR deploy/terraform/terraform.tfvars      # account_id, admin_setup_token, custom_domain …
 
 # 3. Deploy (builds the wasm, then runs terraform apply)
 make tf-init
@@ -158,15 +165,11 @@ make deploy
 terraform -chdir=deploy/terraform output endpoint
 ```
 
-* `ssh_key_files = { "<GitHub account>" = "~/.ssh/xxx" }` reads the private keys at plan time and stores them as the
-  `SSH_KEYS` secret; CI can pass the complete JSON through `TF_VAR_ssh_keys_json` instead. **The private keys end up in
-  the Terraform state**, so use a remote backend with encryption (see `versions.tf`).
-* If neither is set, Terraform does not manage `SSH_KEYS` (`keep_bindings = ["secret_text"]`); set it with
-  `npx wrangler secret put SSH_KEYS --name github2s3` and later applies keep it.
-* `buckets = { "<GitHub account>" = ["repo-a", "repo-b"] }`: repositories returned by ListBuckets (git cannot list
-  repositories, and GUI clients usually start from the bucket list); with `RESTRICT_BUCKETS = "1"` in `settings`, also
-  the only repositories the account may use.
-* `github_tokens = { "<GitHub account>" = "github_pat_..." }`: used with `ssh_key_files`, stored as that account's `token`.
+* Accounts and public buckets are not part of Terraform: add them in the admin panel after the first deploy, so no
+  private key or token ends up in the Terraform state.
+* `admin_setup_token` becomes the `ADMIN_SETUP_TOKEN` secret (see [First use](#admin-panel)). Without it, an
+  `ADMIN_SETUP_TOKEN` set with `npx wrangler secret put` is kept across applies (`keep_bindings = ["secret_text"]`);
+  with it, other secrets are removed, such as the `SSH_KEYS` of older versions (no longer read).
 * Other settings go in `settings` (see the Configuration table below), e.g. `HEAD_CACHE_MS`, `MAX_OBJECT_SIZE`.
 * Requires the cloudflare provider **≥ 5.30.0**: it reads the Worker's current migration tag before each upload and does
   not resend Durable Object migrations that are already applied, so repeated `apply` runs are safe.
@@ -176,25 +179,23 @@ terraform -chdir=deploy/terraform output endpoint
   `x-github2s3-stats` shows the running version (`make build` embeds the commit and build time).
 * Provider 5.30 wrongly reports `Provider produced inconsistent result` (`etag`) on updates that change only the wasm;
   `main.tf` appends the wasm's SHA-256 as a comment to the main module to avoid it, so `apply` completes normally.
-* `terraform.tfstate` contains the private keys and is listed in `.gitignore`; never commit it.
+* `terraform.tfstate` contains the admin setup token and is listed in `.gitignore`; never commit it.
 
 ### Option 2: wrangler
 
 ```sh
-jq -n --rawfile k ~/.ssh/github2s3_ed25519 '{"my-github-user": $k}' | npx wrangler secret put SSH_KEYS
-npx wrangler deploy        # creates the Durable Object and migration from wrangler.toml
+npx wrangler secret put ADMIN_SETUP_TOKEN   # recommended: a long random string; keep it
+npx wrangler deploy                          # creates the Durable Object and migration from wrangler.toml
 ```
 
-`SSH_KEYS` is optional when accounts are managed in the [admin panel](#admin-panel).
-A `SSH_KEYS` value can also be an object: `{"key": "<private key>", "token": "<GitHub token>", "buckets": ["repo-a","repo-b"], "secret": "<an extra, shorter accepted secret>"}`.
-At least one of `key` and `token` is required; without a `key`, a `secret` (the Secret Access Key) is required too.
-`buckets` is returned by ListBuckets (git cannot list repositories). The KV cache can be bound as `BLOB_META` in `wrangler.toml` (optional).
-The token needs Contents read/write on the repositories (this covers git over HTTPS and the REST blob and tree calls).
+Then add the accounts and public buckets in the [admin panel](#admin-panel). The KV cache can be bound as `BLOB_META`
+in `wrangler.toml` (optional).
 
 ## Admin panel
 
-A static page (`web/`) manages accounts (Access Key ID, SSH private key, PAT, Secret Access Key, buckets), public
-buckets and settings without redeploying. `.github/workflows/pages.yml` publishes it to GitHub Pages; it talks to the
+A static page (`web/`) manages accounts (Access Key ID, PAT, Secret Access Key, an account SSH key, and buckets, each
+with an optional deploy key), public buckets and settings without redeploying. Accounts and public buckets exist only
+here. `.github/workflows/pages.yml` publishes it to GitHub Pages; it talks to the
 Worker's `/__admin/*` API.
 
 ```
@@ -204,7 +205,7 @@ Browser (GitHub Pages, web/) ──HTTPS + bearer token──▶ Front Worker /_
                                      administrator, sessions, stored configuration
                                                           │ cached for ADMIN_CONFIG_TTL_SECS
                                                           ▼
-                       Front Worker and repository objects: environment + stored configuration
+           Front Worker and repository objects: accounts, public buckets, settings (over the environment)
 ```
 
 **Publishing the page**
@@ -224,14 +225,23 @@ The page has no build step and no dependencies, so it can be served from anywher
 * **Whoever completes the setup first becomes the administrator.** Set the `ADMIN_SETUP_TOKEN` secret before deploying
   (`npx wrangler secret put ADMIN_SETUP_TOKEN`, or `admin_setup_token` in Terraform) so the setup needs it. The same
   token resets forgotten credentials ("Forgot the password?" on the sign-in screen); the configuration is kept.
-* `ADMIN=off` turns the API off; `ADMIN_ORIGINS` limits the origins that may call it (e.g. `https://you.github.io`).
+* `ADMIN_ORIGINS` limits the origins that may call the API (e.g. `https://you.github.io`).
 
 **How it works**
 
-* The stored configuration is laid over the environment: panel accounts and public buckets are merged into `SSH_KEYS`
-  and `PUBLIC_BUCKETS` (a panel entry replaces an environment entry of the same name, ignoring case), and panel settings
-  replace environment variables. Accounts from `SSH_KEYS` are listed read-only and can be overridden. `ADMIN*` stay in
-  the environment, so the panel cannot lock itself out.
+* Accounts and public buckets come only from the panel (`SSH_KEYS` and `PUBLIC_BUCKETS` are no longer read). Panel
+  settings replace environment variables of the same name; `ADMIN*` stay in the environment, so the panel cannot lock
+  itself out.
+* **Deploy keys**: each bucket can have its own private key, since GitHub binds a deploy key to one repository. For a
+  repository, the Worker uses its bucket's deploy key, else the account's SSH key (with a PAT, git runs over HTTPS
+  anyway). S3 clients sign with the account's Secret Access Key or SSH key for every bucket, or with a deploy key for
+  its own bucket only. An account needs something clients can sign with, and a way into GitHub for every bucket.
+  CopyObject across repositories over SSH needs a key that reaches both (the account key), or a PAT.
+* **Generated keys**: "Generate a key" (for a bucket's deploy key or the account key) makes an Ed25519 key in the Worker
+  when you save. The private key is stored and never handed out; the panel then lists the public keys with a link to
+  the repository's "Add deploy key" page (check **Allow write access**), and the edit dialog keeps showing them.
+  Since nobody else holds a generated key, clients cannot sign with it: such an account needs a Secret Access Key
+  (or a key you uploaded).
 * Each save is validated (private keys parsed, the whole configuration built) and bumps a version; a save based on an
   older version gets `409` and the page reloads. Changes apply within `ADMIN_CONFIG_TTL_SECS` (10 s): front Worker
   isolates reload in the background and pass the version they use to repository objects, which reload too and build
@@ -242,8 +252,8 @@ The page has no build step and no dependencies, so it can be served from anywher
   256-bit bearer tokens, stored hashed, valid for 12 hours. After 5 failed attempts the panel locks for 30 s, doubling
   up to 15 minutes. Changing the password signs out every other session.
 * The state lives in the storage of one more object of the existing `RepoObject` class (`__github2s3_admin`), so no
-  new binding or migration is needed. Like `SSH_KEYS`, it holds private keys and tokens: anyone with access to the
-  Cloudflare account can read them.
+  new binding or migration is needed. It holds private keys and tokens: anyone with access to the Cloudflare account
+  can read them.
 * Unsigned requests under `/__admin/` go to the panel; signed S3 requests to a repository named `__admin` still work.
 
 ## Region → ref rules
@@ -294,16 +304,14 @@ Path-style addressing (`/bucket/key`) is the default. For virtual-hosted style, 
 
 ## Public buckets (anonymous reads)
 
-`PUBLIC_BUCKETS` lists buckets that can be read **without a signature**; each name maps to an `owner/repo` and a ref (like
-an AWS public-read bucket):
+Public buckets, set in the admin panel, can be read **without a signature**; each name maps to an `owner/repo`, a ref
+and whether listing is allowed (like an AWS public-read bucket):
 
-```json
-{
-  "photos": "alice/photos",
-  "assets": "alice/site@refs/data/assets",
-  "docs":   {"repo": "alice/docs", "ref": "gh-pages", "list": true}
-}
-```
+| Name | owner/repo | Ref | Allow listing |
+| --- | --- | --- | --- |
+| `photos` | `alice/photos` | (default branch) | no |
+| `assets` | `alice/site` | `refs/data/assets` | no |
+| `docs` | `alice/docs` | `gh-pages` | yes |
 
 ```sh
 curl https://s3.example.com/photos/2024/a.jpg                       # path-style
@@ -312,10 +320,10 @@ curl "https://s3.example.com/photos/2024/a.jpg?versionId=<commit>"  # a historic
 aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/2024/a.jpg .
 ```
 
-* Only GetObject, HeadObject and HeadBucket are allowed; ListObjects needs `"list": true`. Writes and subresources
+* Only GetObject, HeadObject and HeadBucket are allowed; ListObjects needs "Allow listing". Writes and subresources
   (`?acl`, ...) are always `403`.
 * The ref is a branch name or a full `refs/...`; without one, the repo's default branch.
-* A private repo can be a public bucket too: the Worker reads it with the account's SSH key or token. Without a configured
+* A private repo can be a public bucket too: the Worker reads it with the account's token, or the bucket's deploy key / the account's SSH key. Without a configured
   account, only repos that are public on GitHub can be read.
 * Signed requests are routed by access key as always; unlisted buckets answer anonymous requests with `403`.
 * Responses go through the edge cache and raw downloads as well, and `CORS_ALLOW_ORIGIN` applies (browsers can load them directly).
@@ -358,17 +366,18 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 
 ## Configuration
 
+Accounts and public buckets are set in the [admin panel](#admin-panel). The settings below are environment variables
+(`wrangler.toml` / Terraform `settings`); the panel can override all of them except `ADMIN*`.
+
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SSH_KEYS` (secret) | — | `{"account": "private key"}`, or `{"account": {"key", "token", "secret", "buckets"}}` |
 | `GIT_TRANSPORT` | `auto` | `auto`: HTTPS whenever possible (see Transports); `ssh`: SSH only; `https`: HTTPS only |
 | `GIT_HTTP_BASE` | `https://github.com` (when `SSH_HOST` is GitHub) | Smart HTTP base URL; `off` disables |
 | `RAW_BASE_URL` | `https://raw.githubusercontent.com` (likewise) | Where file contents are read; `off` disables |
 | `HTTP_REPO_TEMPLATE` | `REPO_PATH_TEMPLATE` without `.git` | `owner/repo` in HTTPS and raw URLs |
 | `RAW_HEAD_MAX` | `20` | At most this many sizes per request are read with raw HEAD requests; more come from git |
 | `PACK_COMPRESSION` | `none` | `none`: blobs are not deflated on push (saves CPU); `auto`: deflate, except already-compressed formats |
-| `PUBLIC_BUCKETS` | — | Buckets readable anonymously (see Public buckets) |
-| `RESTRICT_BUCKETS` | — | When `1`, each account may only use the `buckets` listed for it in `SSH_KEYS` (reads, writes and CopyObject sources); otherwise every repo its key can reach is a bucket |
+| `RESTRICT_BUCKETS` | — | When `1`, each account may only use the buckets listed for it in the admin panel (reads, writes and CopyObject sources); otherwise every repo its key can reach is a bucket |
 | `GITHUB_API_BASE` | `https://api.github.com` (when `SSH_HOST` is GitHub) | REST API base (needs the account's token); `off` disables |
 | `API_BLOB_MIN_BYTES` | `1048576` | Blobs at least this large are uploaded with the REST API; `off` disables |
 | `BENCH_ENDPOINT` | — | When `1`, serves `GET /__bench` (see Measuring CPU) |
@@ -389,7 +398,6 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 | `CORS_ALLOW_ORIGIN` | `*` | Allowed origins (comma-separated); `off` disables. Requests still need a valid signature; browser-based S3 clients need this |
 | `DEBUG_HEADERS` | — | When `1`, responses include `x-github2s3-stats` |
 | `BLOB_META` (KV binding) | — | Persistent cache of blob sizes |
-| `ADMIN` | on | `off` disables the admin panel API (`/__admin/*`) |
 | `ADMIN_SETUP_TOKEN` (secret) | — | Required by the admin panel's first-time setup; its holder can reset the admin credentials |
 | `ADMIN_ORIGINS` | `*` | Origins allowed to call the admin API (comma-separated) |
 | `ADMIN_CONFIG_TTL_SECS` | `10` | How long Workers reuse the admin panel's configuration before reloading it |
@@ -406,8 +414,10 @@ cargo run --example probe -- github.com 22 ~/.ssh/id_ed25519 owner/repo.git   # 
 The end-to-end test creates a private `sshd` (127.0.0.1:2222), test keys and bare repos in a temporary directory, plus
 `fake_github.py` (127.0.0.1:8788), a stand-in for github.com's HTTPS side: smart HTTP through `git http-backend`, and raw
 files with HEAD and Range (bob's repos are private, dave only has a token). It runs the front Worker and the Durable
-Object in the real workerd runtime, and covers functionality (96 checks, including transports, the REST API and public buckets),
-concurrency, large objects and the efficiency metrics of `efficiency.py`, finishing with `git fsck --strict` on every repo.
+Object in the real workerd runtime, configures the accounts through the admin API (`configure.py`), and covers
+functionality (96 checks, including transports, the REST API and public buckets, ending with `git fsck --strict` on
+every repo), concurrency, large objects, the efficiency metrics of `efficiency.py`, and the admin API with per-bucket
+deploy keys (`test_admin.py`).
 
 ## Code layout
 
@@ -417,7 +427,7 @@ src/git/            pkt-line, protocol v2 fetch/ls-refs, receive-pack push, smar
 src/service.rs      Per-repo service: transport choice (HTTPS / SSH), connection pool, raw URLs, head tracking, oid caches, write coalescing (group commit)
 src/github.rs       GitHub REST API: blob uploads (streamed base64), tree listings with sizes
 src/bench.rs        CPU micro-benchmarks behind GET /__bench
-src/admin.rs        Admin panel API: administrator, sessions, stored configuration laid over the environment
+src/admin.rs        Admin panel API: administrator, sessions, accounts (deploy keys), public buckets, setting overrides
 src/s3/             SigV4, XML, routing and the S3 operations
 src/worker_entry.rs Front Worker (routing, public buckets, edge cache, raw downloads) and Durable Object (SQLite multipart staging, keepalive alarm)
 deploy/terraform/   Terraform deployment (Worker, Durable Object, KV, domains)

@@ -299,8 +299,10 @@ fn error_response(cfg: &Config, req: &HttpRequest, e: S3Error) -> HttpResponse {
 /// bucket allowed for the key. The body is checked later, where it is read.
 pub fn admit(cfg: &Config, req: &HttpRequest, now: i64) -> Result<(), HttpResponse> {
     let query = parse_query(&req.query);
+    let bucket = bucket_and_key(cfg, req).ok().and_then(|(b, _)| b);
     let checked = auth::verify(req, &query, now, |ak| {
-        cfg.account(ak).map(|a| a.secret_candidates())
+        cfg.account(ak)
+            .map(|a| a.secret_candidates(bucket.as_deref()))
     })
     .and_then(|a| match bucket_and_key(cfg, req)? {
         (Some(b), _) if !cfg.bucket_allowed(&a.access_key, &b) => Err(bucket_denied()),
@@ -438,8 +440,11 @@ async fn route<P: Platform>(
     }
     let query = parse_query(&req.query);
     let now = (p.now_ms() / 1000) as i64;
+    // A deploy key is only accepted for its own bucket.
+    let addressed = bucket_and_key(cfg, req).ok().and_then(|(b, _)| b);
     let auth = auth::verify(req, &query, now, |ak| {
-        cfg.account(ak).map(|a| a.secret_candidates())
+        cfg.account(ak)
+            .map(|a| a.secret_candidates(addressed.as_deref()))
     })?;
     let account = cfg
         .account(&auth.access_key)
@@ -473,7 +478,7 @@ async fn route<P: Platform>(
         req,
         query: query.clone(),
         account: account.name.clone(),
-        buckets: account.buckets.clone(),
+        buckets: account.bucket_names(),
         bucket,
         region: auth.region.clone(),
         spec: spec.clone(),
