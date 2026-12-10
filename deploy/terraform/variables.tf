@@ -68,6 +68,17 @@ variable "ssh_keys_json" {
   sensitive   = true
 }
 
+variable "admin_setup_token" {
+  description = <<-EOT
+    Optional ADMIN_SETUP_TOKEN secret: the admin panel's first-time setup
+    needs it, and its holder can reset forgotten admin credentials. Without
+    it, whoever opens the panel first creates the administrator.
+  EOT
+  type        = string
+  default     = null
+  sensitive   = true
+}
+
 variable "settings" {
   description = "Plain-text configuration variables (see the README's configuration table)."
   type        = map(string)
@@ -79,6 +90,10 @@ variable "settings" {
   validation {
     condition     = !contains(keys(var.settings), "SSH_KEYS")
     error_message = "SSH_KEYS is a secret; use ssh_key_files or ssh_keys_json."
+  }
+  validation {
+    condition     = !contains(keys(var.settings), "ADMIN_SETUP_TOKEN")
+    error_message = "ADMIN_SETUP_TOKEN is a secret; use admin_setup_token."
   }
 }
 

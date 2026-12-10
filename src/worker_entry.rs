@@ -13,7 +13,13 @@
 //!   operation on its long-lived `RepoService` (git over HTTPS or persistent
 //!   SSH connections, caches, write coalescing). Multipart parts are staged
 //!   in its SQLite storage.
+//! * The admin panel's API (`/__admin/*`) is served by one more object of
+//!   the same class, named [`admin::OBJECT_NAME`], which also stores the
+//!   configuration the panel manages. Workers cache it for
+//!   `ADMIN_CONFIG_TTL_SECS`; the front worker tells repository objects
+//!   which version it used, so they reload when it changes.
 
+use crate::admin::{self, AdminStore, StoredConfig};
 use crate::config::{Config, PublicBucket};
 use crate::err;
 use crate::platform::{HttpExchange, HttpHead, PartInfo, Platform, UploadInfo};
@@ -45,6 +51,8 @@ const H_PUBLIC: &str = "x-github2s3-public";
 const H_RAW_FAILED: &str = "x-github2s3-raw-failed";
 /// Where a GetObject body came from (debug headers only).
 const H_SOURCE: &str = "x-github2s3-source";
+/// Version of the stored configuration the front worker used.
+const H_CONFIG: &str = "x-github2s3-config";
 const INTERNAL_PREFIX: &str = "x-github2s3-";
 /// Part data is stored in rows of at most this size (SQLite row limit is 2 MB).
 const CHUNK: usize = 1024 * 1024;
@@ -133,6 +141,20 @@ fn sql_str(v: &SqlStorageValue) -> String {
     }
 }
 
+fn sql_rows(
+    sql: &SqlStorage,
+    q: &str,
+    args: Vec<SqlStorageValue>,
+) -> crate::Result<Vec<Vec<SqlStorageValue>>> {
+    let cursor = sql
+        .exec(q, args)
+        .map_err(|e| err!(Internal, "storage: {e}"))?;
+    cursor
+        .raw()
+        .collect::<worker::Result<Vec<_>>>()
+        .map_err(|e| err!(Internal, "storage: {e}"))
+}
+
 impl WorkerPlatform {
     fn rows(
         &self,
@@ -143,13 +165,41 @@ impl WorkerPlatform {
             .sql
             .as_ref()
             .ok_or_else(|| err!(Internal, "durable storage unavailable"))?;
-        let cursor = sql
-            .exec(q, args)
-            .map_err(|e| err!(Internal, "storage: {e}"))?;
-        cursor
-            .raw()
-            .collect::<worker::Result<Vec<_>>>()
-            .map_err(|e| err!(Internal, "storage: {e}"))
+        sql_rows(sql, q, args)
+    }
+}
+
+/// The admin object's key/value table.
+struct SqlStore(SqlStorage);
+
+const ADMIN_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS admin_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);";
+
+impl SqlStore {
+    fn open(state: &State) -> Self {
+        let sql = state.storage().sql();
+        let _ = sql.exec(ADMIN_SCHEMA, None);
+        SqlStore(sql)
+    }
+}
+
+impl AdminStore for SqlStore {
+    fn get(&self, key: &str) -> crate::Result<Option<String>> {
+        let rows = sql_rows(
+            &self.0,
+            "SELECT v FROM admin_kv WHERE k = ?",
+            vec![key.into()],
+        )?;
+        Ok(rows.first().map(|r| sql_str(&r[0])))
+    }
+
+    fn put(&self, key: &str, value: &str) -> crate::Result<()> {
+        sql_rows(
+            &self.0,
+            "INSERT OR REPLACE INTO admin_kv (k, v) VALUES (?, ?)",
+            vec![key.into(), value.into()],
+        )?;
+        Ok(())
     }
 }
 
@@ -355,6 +405,143 @@ fn load_config(env: &Env) -> std::result::Result<Config, String> {
         .map_err(|e| format!("worker configuration error: {}", e.msg))
 }
 
+fn admin_enabled(env: &Env) -> bool {
+    admin::enabled(&|k: &str| lookup(env, k))
+}
+
+fn admin_stub(env: &Env) -> worker::Result<Stub> {
+    env.durable_object("REPO")?.get_by_name(admin::OBJECT_NAME)
+}
+
+/// The configuration stored by the admin panel.
+async fn fetch_stored(env: &Env) -> std::result::Result<StoredConfig, String> {
+    let fail = |e: String| format!("loading the stored configuration: {e}");
+    let go = async {
+        let h = Headers::new();
+        h.set(H_INTERNAL, "config")?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get).with_headers(h);
+        let req = Request::new_with_init("https://admin.internal/config", &init)?;
+        let mut resp = admin_stub(env)?.fetch_with_request(req).await?;
+        let status = resp.status_code();
+        Ok::<_, worker::Error>((status, resp.text().await?))
+    };
+    let (status, text) = go.await.map_err(|e| fail(e.to_string()))?;
+    if status != 200 {
+        return Err(fail(format!("status {status}: {text}")));
+    }
+    serde_json::from_str(&text).map_err(|e| fail(e.to_string()))
+}
+
+/// The environment with the stored configuration laid over it.
+fn build_config(env: &Env, stored: &StoredConfig) -> std::result::Result<Config, String> {
+    stored
+        .build(|k| lookup(env, k))
+        .map_err(|e| format!("worker configuration error: {}", e.msg))
+}
+
+/// The front worker's copy of the configuration (per isolate).
+struct FrontConfig {
+    cfg: Rc<Config>,
+    version: u64,
+    loaded: u64,
+}
+
+thread_local! {
+    static FRONT: RefCell<Option<FrontConfig>> = const { RefCell::new(None) };
+    /// When a background reload started (0 = none running).
+    static RELOADING: Cell<u64> = const { Cell::new(0) };
+}
+
+async fn reload_front(env: &Env) -> std::result::Result<(Rc<Config>, u64), String> {
+    let stored = fetch_stored(env).await?;
+    let cfg = Rc::new(build_config(env, &stored)?);
+    FRONT.with(|f| {
+        let mut slot = f.borrow_mut();
+        // A slower reload that started earlier never replaces a newer copy.
+        if slot.as_ref().is_some_and(|c| c.version > stored.version) {
+            return;
+        }
+        *slot = Some(FrontConfig {
+            cfg: cfg.clone(),
+            version: stored.version,
+            loaded: Date::now().as_millis(),
+        })
+    });
+    Ok((cfg, stored.version))
+}
+
+/// The configuration for a front worker request, and the stored version it
+/// includes (`None` with the admin panel off: environment only). A copy
+/// older than `ADMIN_CONFIG_TTL_SECS` still serves the request while a
+/// fresh one loads in the background.
+async fn front_config(
+    env: &Env,
+    ctx: &Context,
+) -> std::result::Result<(Rc<Config>, Option<u64>), String> {
+    if !admin_enabled(env) {
+        return load_config(env).map(|c| (Rc::new(c), None));
+    }
+    let now = Date::now().as_millis();
+    let cached = FRONT.with(|f| {
+        f.borrow()
+            .as_ref()
+            .map(|c| (c.cfg.clone(), c.version, c.loaded))
+    });
+    let Some((cfg, version, loaded)) = cached else {
+        return reload_front(env).await.map(|(c, v)| (c, Some(v)));
+    };
+    let ttl = admin::config_ttl_ms(&|k: &str| lookup(env, k));
+    let running = RELOADING.with(Cell::get);
+    // A reload that never finished (its isolate task was cut off) does not
+    // block the next one forever.
+    if now.saturating_sub(loaded) >= ttl && now.saturating_sub(running) > 30_000 {
+        RELOADING.with(|r| r.set(now));
+        let env = env.clone();
+        ctx.wait_until(async move {
+            let _ = reload_front(&env).await;
+            RELOADING.with(|r| r.set(0));
+        });
+    }
+    Ok((cfg, Some(version)))
+}
+
+/// `/__admin/*`: CORS preflights are answered here, everything else by the
+/// admin object.
+async fn admin_front(req: Request, env: &Env, http: &HttpRequest) -> worker::Result<Response> {
+    let cors = admin::cors_headers(&|k: &str| lookup(env, k), http);
+    let resp = if http.method == "OPTIONS" {
+        Response::empty()?.with_status(204)
+    } else {
+        let h = Headers::new();
+        for (k, v) in &http.headers {
+            if k == "authorization" || k == "content-type" {
+                h.set(k, v)?;
+            }
+        }
+        h.set(H_INTERNAL, "admin")?;
+        let mut init = RequestInit::new();
+        init.with_method(req.method()).with_headers(h);
+        if http.method != "GET" && http.method != "HEAD" {
+            init.with_body(req.inner().body().map(JsValue::from));
+        }
+        let url = format!("https://admin.internal{}", http.path);
+        let resp = admin_stub(env)?
+            .fetch_with_request(Request::new_with_init(&url, &init)?)
+            .await?;
+        if resp.headers().get(admin::H_VERSION)?.is_some() {
+            // The configuration changed: this isolate reloads it at once.
+            FRONT.with(|f| *f.borrow_mut() = None);
+        }
+        resp
+    };
+    let h = public_headers(resp.headers())?;
+    for (k, v) in cors {
+        h.set(&k, &v)?;
+    }
+    Ok(resp.with_headers(h))
+}
+
 fn to_response(r: HttpResponse) -> worker::Result<Response> {
     let mut resp = if r.body.is_empty() {
         Response::empty()?
@@ -417,10 +604,6 @@ fn strip_internal(resp: Response) -> worker::Result<Response> {
 
 #[event(fetch)]
 pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
-    let cfg = match load_config(&env) {
-        Ok(c) => c,
-        Err(e) => return plain_error(500, "InternalError", &e),
-    };
     let (method, path, query, mut headers) = request_parts(&req)?;
     // Clients must never be able to speak the internal protocol.
     headers.retain(|(k, _)| !k.starts_with(INTERNAL_PREFIX));
@@ -434,6 +617,22 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
                 .and_then(|u| u.host_str().map(String::from))
                 .unwrap_or_default()
         });
+    let http = HttpRequest {
+        method: method.clone(),
+        path,
+        query: query.clone(),
+        host: host.clone(),
+        headers: headers.clone(),
+    };
+    // The admin API works even while the configuration is invalid, so the
+    // panel can fix it.
+    if admin::is_admin_request(&http) && admin_enabled(&env) {
+        return admin_front(req, &env, &http).await;
+    }
+    let (cfg, config_version) = match front_config(&env, &ctx).await {
+        Ok(c) => c,
+        Err(e) => return plain_error(500, "InternalError", &e),
+    };
 
     // Reject oversized bodies before buffering them (allow framing overhead for aws-chunked).
     let limit = cfg.max_object_size + cfg.max_object_size / 16 + 64 * 1024;
@@ -448,16 +647,9 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
             "Your proposed upload exceeds the maximum allowed object size.",
         );
     }
-    if cfg.bench && method == "GET" && path == "/__bench" {
+    if cfg.bench && method == "GET" && http.path == "/__bench" {
         return bench(&query).await;
     }
-    let http = HttpRequest {
-        method: method.clone(),
-        path,
-        query: query.clone(),
-        host: host.clone(),
-        headers: headers.clone(),
-    };
 
     // Signed requests go to the repository of their access key; unsigned
     // reads of a public bucket to the repository it maps to.
@@ -500,6 +692,9 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     fwd_headers.set(H_OWNER, &owner)?;
     fwd_headers.set(H_REPO, &repo)?;
     fwd_headers.set(H_HOST, &host)?;
+    if let Some(v) = config_version {
+        fwd_headers.set(H_CONFIG, &v.to_string())?;
+    }
     if let Some(name) = &public {
         fwd_headers.set(H_PUBLIC, name)?;
     }
@@ -859,7 +1054,9 @@ async fn finish(
 pub struct RepoObject {
     state: State,
     env: Env,
-    cfg: RefCell<Option<Rc<Config>>>,
+    /// The configuration and the stored version it includes (0 with the
+    /// admin panel off).
+    cfg: RefCell<Option<(Rc<Config>, u64)>>,
     svc: RefCell<Option<Rc<RepoService<WorkerPlatform>>>>,
     alarm_set: Cell<bool>,
 }
@@ -871,13 +1068,69 @@ CREATE TABLE IF NOT EXISTS mp_chunks (id TEXT NOT NULL, part INTEGER NOT NULL, s
 ";
 
 impl RepoObject {
-    fn config(&self) -> std::result::Result<Rc<Config>, String> {
-        if let Some(c) = self.cfg.borrow().clone() {
-            return Ok(c);
+    /// The configuration, reloaded when the front worker used a newer
+    /// stored version (`want`) than this object has.
+    async fn config(&self, want: Option<u64>) -> std::result::Result<Rc<Config>, String> {
+        let cached = self.cfg.borrow().clone();
+        if let Some((c, v)) = &cached {
+            if want.is_none_or(|w| w <= *v) {
+                return Ok(c.clone());
+            }
         }
-        let c = Rc::new(load_config(&self.env)?);
-        *self.cfg.borrow_mut() = Some(c.clone());
-        Ok(c)
+        let (cfg, version) = if admin_enabled(&self.env) {
+            let stored = fetch_stored(&self.env).await?;
+            let cfg = build_config(&self.env, &stored)?;
+            (cfg, stored.version)
+        } else {
+            (load_config(&self.env)?, 0)
+        };
+        let mut slot = self.cfg.borrow_mut();
+        match slot.as_ref() {
+            // A concurrent request loaded a newer one meanwhile.
+            Some((c, v)) if *v > version => return Ok(c.clone()),
+            // Credentials or settings changed: the next request builds a new
+            // service (in-flight ones finish on the old one; pushes are
+            // compare-and-swap, so they cannot clobber each other).
+            Some((_, v)) if *v != version => *self.svc.borrow_mut() = None,
+            _ => {}
+        }
+        let cfg = Rc::new(cfg);
+        *slot = Some((cfg.clone(), version));
+        Ok(cfg)
+    }
+
+    /// The admin object: the stored configuration, for Workers.
+    fn admin_config(&self) -> worker::Result<Response> {
+        match admin::stored_config(&SqlStore::open(&self.state)) {
+            Ok(c) => Response::from_json(&c),
+            Err(e) => plain_error(500, "InternalError", &e.msg),
+        }
+    }
+
+    /// The admin object: the admin panel's API.
+    async fn admin_api(&self, mut req: Request) -> worker::Result<Response> {
+        let (method, path, query, headers) = request_parts(&req)?;
+        let body = if method == "GET" || method == "HEAD" {
+            Vec::new()
+        } else {
+            req.bytes().await?
+        };
+        let http = HttpRequest {
+            method,
+            path,
+            query,
+            host: String::new(),
+            headers,
+        };
+        let store = SqlStore::open(&self.state);
+        let env = |k: &str| lookup(&self.env, k);
+        to_response(admin::handle(
+            &store,
+            &env,
+            Date::now().as_millis(),
+            &http,
+            &body,
+        ))
     }
 
     /// The repository service, created on first use. `None` if the account
@@ -942,7 +1195,17 @@ impl DurableObject for RepoObject {
     }
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
-        let cfg = match self.config() {
+        // Only the front worker sets internal headers (it strips client copies).
+        match req.headers().get(H_INTERNAL)?.as_deref() {
+            Some("config") => return self.admin_config(),
+            Some("admin") => return self.admin_api(req).await,
+            _ => {}
+        }
+        let want = req
+            .headers()
+            .get(H_CONFIG)?
+            .and_then(|v| v.parse::<u64>().ok());
+        let cfg = match self.config(want).await {
             Ok(c) => c,
             Err(e) => return plain_error(500, "InternalError", &e),
         };
@@ -1044,7 +1307,7 @@ impl DurableObject for RepoObject {
     /// pay for a handshake, while the repository is in use.
     async fn alarm(&self) -> worker::Result<Response> {
         self.alarm_set.set(false);
-        let (Ok(cfg), Some(svc)) = (self.config(), self.svc.borrow().clone()) else {
+        let (Ok(cfg), Some(svc)) = (self.config(None).await, self.svc.borrow().clone()) else {
             return Response::empty();
         };
         let idle = Date::now()

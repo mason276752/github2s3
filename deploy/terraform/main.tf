@@ -19,7 +19,11 @@ locals {
     local.ssh_keys_json == null ? [] : [
       merge(local.binding, { type = "secret_text", name = "SSH_KEYS", text = local.ssh_keys_json })
     ],
+    var.admin_setup_token == null ? [] : [
+      merge(local.binding, { type = "secret_text", name = "ADMIN_SETUP_TOKEN", text = var.admin_setup_token })
+    ],
     # One Durable Object per repository: git connections, caches, write coalescing.
+    # One more object of the same class stores the admin panel's state.
     [merge(local.binding, { type = "durable_object_namespace", name = "REPO", class_name = "RepoObject" })],
     var.enable_kv_cache ? [
       merge(local.binding, { type = "kv_namespace", name = "BLOB_META", namespace_id = cloudflare_workers_kv_namespace.blob_meta[0].id })

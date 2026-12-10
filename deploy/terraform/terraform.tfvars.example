@@ -1,6 +1,13 @@
 # Copy to terraform.tfvars (git-ignored) and fill in.
 account_id = "0123456789abcdef0123456789abcdef"
 
+# Accounts can be managed here, or in the admin panel (web/, /__admin/*),
+# or both (a panel account replaces one of the same name defined here).
+
+# Recommended with the admin panel: needed for its first-time setup, and to
+# reset forgotten admin credentials.
+# admin_setup_token = "<a long random string>"
+
 # GitHub account (S3 Access Key ID) -> private key that can push to its repos.
 ssh_key_files = {
   "my-github-user" = "~/.ssh/github2s3_ed25519"
@@ -28,6 +35,8 @@ buckets = {
 #   CORS_ALLOW_ORIGIN = "*"        # default; "off" disables CORS
 #   PUBLIC_BUCKETS   = "{\"photos\": \"my-github-user/my-repo\"}"   # anonymous reads
 #   RESTRICT_BUCKETS = "1"          # accounts may only use their `buckets`
+#   ADMIN_ORIGINS    = "https://my-github-user.github.io"   # who may call the admin API (default *)
+#   # ADMIN          = "off"        # disable the admin panel
 # }
 
 # Recommended: the edge blob cache only works on a custom domain.

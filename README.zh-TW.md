@@ -177,10 +177,62 @@ jq -n --rawfile k ~/.ssh/github2s3_ed25519 '{"my-github-user": $k}' | npx wrangl
 npx wrangler deploy        # 依 wrangler.toml 建立 Durable Object 與 migration
 ```
 
+用[管理後台](#管理後台)管理帳號時，`SSH_KEYS` 可以不設定。
 `SSH_KEYS` 的值也可以是物件：`{"key": "<私鑰>", "token": "<GitHub token>", "buckets": ["repo-a","repo-b"], "secret": "<額外接受的短 secret>"}`。
 `key` 與 `token` 至少要有一個；沒有 `key` 時必須設定 `secret`（當作 Secret Access Key）。
 `buckets` 會出現在 ListBuckets 的結果裡（git 無法列出 repo）。KV 快取可在 `wrangler.toml` 綁定為 `BLOB_META`（可選）。
 token 需要該 repo 的 Contents 讀寫權限（git over HTTPS、REST 的 blob 與 tree 都包含在內）。
+
+## 管理後台
+
+靜態網頁（`web/`）可以管理帳號（Access Key ID、SSH 私鑰、PAT、Secret Access Key、Buckets）、公開 bucket 與設定，
+不用重新部署。`.github/workflows/pages.yml` 會把它部署到 GitHub Pages，網頁再呼叫 Worker 的 `/__admin/*` API。
+
+```
+瀏覽器（GitHub Pages，web/）──HTTPS + bearer token──▶ 前端 Worker /__admin/*
+                                                          ▼
+                                     Durable Object「__github2s3_admin」（SQLite）
+                                     管理員、登入工作階段、儲存的設定
+                                                          │ 快取 ADMIN_CONFIG_TTL_SECS
+                                                          ▼
+                              前端 Worker 與各 repo 物件：環境變數 + 儲存的設定
+```
+
+**部署網頁**
+
+1. Settings → Pages → Source 選 **GitHub Actions**。
+2. 可選：Settings → Secrets and variables → Actions → **Variables** 新增 `GITHUB2S3_ENDPOINT` = Worker 網址
+   （連線畫面會預先填好）。
+3. 推送 `web/` 底下的變更到 `main`，或手動執行 workflow。網址是 `https://<user>.github.io/<repo>/`。
+
+網頁沒有建置步驟也沒有相依套件，放在哪裡都能用（例如 `python3 -m http.server -d web`）；
+加上 `?endpoint=https://s3.example.com` 可以預先填入端點。
+
+**第一次使用**
+
+* 開啟網頁、輸入 Worker 網址。還沒有管理員的 Worker 會顯示**首次設定**：設定使用者名稱與密碼（至少 8 個字元），
+  之後都用它登入。
+* **最先完成設定的人就是管理員。** 建議部署前先設定 `ADMIN_SETUP_TOKEN` secret
+  （`npx wrangler secret put ADMIN_SETUP_TOKEN`，或 Terraform 的 `admin_setup_token`），首次設定就必須輸入它。
+  同一個權杖也能重設忘記的帳密（登入畫面的「忘記密碼？」），已儲存的設定會保留。
+* `ADMIN=off` 關閉管理 API；`ADMIN_ORIGINS` 限制可以呼叫它的來源（例如 `https://you.github.io`）。
+
+**運作方式**
+
+* 儲存的設定疊加在環境變數之上：後台的帳號與公開 bucket 會併入 `SSH_KEYS` 與 `PUBLIC_BUCKETS`（同名時以後台為準，
+  不分大小寫），後台的設定值取代同名環境變數。來自 `SSH_KEYS` 的帳號以唯讀顯示，可以用同名帳號覆蓋。
+  `ADMIN*` 只能在環境變數設定，後台不會把自己鎖在外面。
+* 每次儲存都會驗證（解析私鑰、建立完整設定）並遞增版本；以舊版本為基礎的儲存會得到 `409`，網頁會重新載入。
+  變更在 `ADMIN_CONFIG_TTL_SECS`（10 秒）內生效：前端 Worker 的 isolate 會在背景重新載入，並把使用的版本傳給
+  repo 物件，repo 物件也會重新載入，並用新的憑證建立連線。
+* 秘密只能寫入：API 不會回傳私鑰、PAT 或 secret，只回傳金鑰類型、指紋與**公鑰**（可加為 deploy key），
+  以及 PAT 的前後四個字元。
+* 密碼以 PBKDF2-HMAC-SHA256 儲存（10,000 次，符合 Workers 的 CPU 限制）。登入工作階段是隨機的 256 位元
+  bearer token，以雜湊儲存，有效 12 小時。連續失敗 5 次後鎖定 30 秒，之後每次加倍，最長 15 分鐘。
+  變更密碼會登出其他所有工作階段。
+* 狀態存在既有 `RepoObject` 類別的另一個物件（`__github2s3_admin`）的儲存空間，不需要新的綁定或 migration。
+  和 `SSH_KEYS` 一樣，裡面有私鑰與 token：能存取 Cloudflare 帳號的人都讀得到。
+* `/__admin/` 底下沒有簽章的請求會交給後台；對名為 `__admin` 的 repo 的已簽章 S3 請求仍然正常。
 
 ## Region → ref 規則
 
@@ -320,6 +372,10 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 | `CORS_ALLOW_ORIGIN` | `*` | 允許的 origin（逗號分隔）；`off` 關閉。請求仍需有效簽章，瀏覽器版 S3 工具需要它 |
 | `DEBUG_HEADERS` | — | `1` 時回應附上 `x-github2s3-stats` |
 | `BLOB_META`（KV 綁定） | — | blob 大小的持久快取 |
+| `ADMIN` | 開啟 | `off` 關閉管理後台 API（`/__admin/*`） |
+| `ADMIN_SETUP_TOKEN`（secret） | — | 管理後台首次設定需要它；持有者可重設管理員帳密 |
+| `ADMIN_ORIGINS` | `*` | 可以呼叫管理 API 的來源（逗號分隔） |
+| `ADMIN_CONFIG_TTL_SECS` | `10` | Worker 沿用後台設定多久後重新載入 |
 
 ## 開發與測試
 
@@ -343,7 +399,9 @@ src/git/            pkt-line、protocol v2 fetch/ls-refs、receive-pack push、s
 src/service.rs      每個 repo 的服務：傳輸選擇（HTTPS / SSH）、連線池、raw 位址、head 追蹤、oid 快取、寫入合併（group commit）
 src/github.rs       GitHub REST API：blob 上傳（串流 base64）、含大小的 tree 列表
 src/bench.rs        GET /__bench 的 CPU 微基準測試
+src/admin.rs        管理後台 API：管理員、登入工作階段、疊加在環境變數上的設定
 src/s3/             SigV4、XML、路由與各項 S3 操作
 src/worker_entry.rs 前端 Worker（路由、公開 bucket、邊緣快取、raw 下載）與 Durable Object（SQLite multipart 暫存、keepalive alarm）
 deploy/terraform/   Terraform 部署（Worker、Durable Object、KV、網域）
+web/                管理後台：靜態網頁（無建置步驟），由 .github/workflows/pages.yml 部署
 ```

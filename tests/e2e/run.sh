@@ -92,6 +92,8 @@ env = {
     "GITHUB_API_BASE": f"http://127.0.0.1:{gh}/api", "BENCH_ENDPOINT": "1",
     "PUBLIC_BUCKETS": json.dumps({"pub": "alice/data", "bobpub": "bob/store",
                                   "pubx": {"repo": "alice/data", "ref": "refs/data/xxx", "list": True}}),
+    # The admin panel (test_admin.py): setup needs this token; Workers reload its configuration every second.
+    "ADMIN_SETUP_TOKEN": "e2e-setup", "ADMIN_CONFIG_TTL_SECS": "1",
 }
 with open(f"{work}/dev.env", "w") as f:
     for k, v in env.items():
@@ -117,6 +119,7 @@ export GH_ENDPOINT="http://127.0.0.1:$GH_PORT"
 "$WORK/venv/bin/python" "$HERE/stress.py" "$WORK" | tee "$WORK/stress.out"
 ! grep -q FAIL "$WORK/stress.out"
 "$WORK/venv/bin/python" "$HERE/efficiency.py" "$WORK"
+"$WORK/venv/bin/python" "$HERE/test_admin.py" "$WORK"
 
 if [ -n "${E2E_AWSCLI:-}" ]; then
   export AWS_ACCESS_KEY_ID=alice AWS_SECRET_ACCESS_KEY="$(grep -v -- ----- "$WORK/keys/test_ed25519" | tr -d '\n')"

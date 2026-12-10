@@ -6,6 +6,7 @@
 //! * Bucket            → repository name
 //! * Region            → branch / ref (`main`, `refs/data/xxx`, ...)
 
+pub mod admin;
 pub mod bench;
 pub mod config;
 pub mod error;

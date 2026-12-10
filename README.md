@@ -185,10 +185,66 @@ jq -n --rawfile k ~/.ssh/github2s3_ed25519 '{"my-github-user": $k}' | npx wrangl
 npx wrangler deploy        # creates the Durable Object and migration from wrangler.toml
 ```
 
+`SSH_KEYS` is optional when accounts are managed in the [admin panel](#admin-panel).
 A `SSH_KEYS` value can also be an object: `{"key": "<private key>", "token": "<GitHub token>", "buckets": ["repo-a","repo-b"], "secret": "<an extra, shorter accepted secret>"}`.
 At least one of `key` and `token` is required; without a `key`, a `secret` (the Secret Access Key) is required too.
 `buckets` is returned by ListBuckets (git cannot list repositories). The KV cache can be bound as `BLOB_META` in `wrangler.toml` (optional).
 The token needs Contents read/write on the repositories (this covers git over HTTPS and the REST blob and tree calls).
+
+## Admin panel
+
+A static page (`web/`) manages accounts (Access Key ID, SSH private key, PAT, Secret Access Key, buckets), public
+buckets and settings without redeploying. `.github/workflows/pages.yml` publishes it to GitHub Pages; it talks to the
+Worker's `/__admin/*` API.
+
+```
+Browser (GitHub Pages, web/) ──HTTPS + bearer token──▶ Front Worker /__admin/*
+                                                          ▼
+                                     Durable Object "__github2s3_admin" (SQLite)
+                                     administrator, sessions, stored configuration
+                                                          │ cached for ADMIN_CONFIG_TTL_SECS
+                                                          ▼
+                       Front Worker and repository objects: environment + stored configuration
+```
+
+**Publishing the page**
+
+1. Settings → Pages → Source: **GitHub Actions**.
+2. Optional: Settings → Secrets and variables → Actions → **Variables**: `GITHUB2S3_ENDPOINT` = the Worker's URL
+   (pre-filled on the connect screen).
+3. Push a change under `web/` to `main`, or run the workflow by hand. The page is at `https://<user>.github.io/<repo>/`.
+
+The page has no build step and no dependencies, so it can be served from anywhere (`python3 -m http.server -d web`);
+`?endpoint=https://s3.example.com` pre-fills the endpoint.
+
+**First use**
+
+* Open the page and enter the Worker's URL. A Worker without an administrator shows **First-time setup**: choose a
+  username and a password (at least 8 characters), then sign in with them from then on.
+* **Whoever completes the setup first becomes the administrator.** Set the `ADMIN_SETUP_TOKEN` secret before deploying
+  (`npx wrangler secret put ADMIN_SETUP_TOKEN`, or `admin_setup_token` in Terraform) so the setup needs it. The same
+  token resets forgotten credentials ("Forgot the password?" on the sign-in screen); the configuration is kept.
+* `ADMIN=off` turns the API off; `ADMIN_ORIGINS` limits the origins that may call it (e.g. `https://you.github.io`).
+
+**How it works**
+
+* The stored configuration is laid over the environment: panel accounts and public buckets are merged into `SSH_KEYS`
+  and `PUBLIC_BUCKETS` (a panel entry replaces an environment entry of the same name, ignoring case), and panel settings
+  replace environment variables. Accounts from `SSH_KEYS` are listed read-only and can be overridden. `ADMIN*` stay in
+  the environment, so the panel cannot lock itself out.
+* Each save is validated (private keys parsed, the whole configuration built) and bumps a version; a save based on an
+  older version gets `409` and the page reloads. Changes apply within `ADMIN_CONFIG_TTL_SECS` (10 s): front Worker
+  isolates reload in the background and pass the version they use to repository objects, which reload too and build
+  new connections with the new credentials.
+* Secrets are write-only: the API never returns a private key, PAT or secret, only the key type, its fingerprint and its
+  **public key** (to add as a deploy key), and the PAT's first and last four characters.
+* The password is stored as PBKDF2-HMAC-SHA256 (10,000 rounds, which fits the Workers CPU limit). Sessions are random
+  256-bit bearer tokens, stored hashed, valid for 12 hours. After 5 failed attempts the panel locks for 30 s, doubling
+  up to 15 minutes. Changing the password signs out every other session.
+* The state lives in the storage of one more object of the existing `RepoObject` class (`__github2s3_admin`), so no
+  new binding or migration is needed. Like `SSH_KEYS`, it holds private keys and tokens: anyone with access to the
+  Cloudflare account can read them.
+* Unsigned requests under `/__admin/` go to the panel; signed S3 requests to a repository named `__admin` still work.
 
 ## Region → ref rules
 
@@ -333,6 +389,10 @@ aws s3 cp --no-sign-request --endpoint-url https://s3.example.com s3://photos/20
 | `CORS_ALLOW_ORIGIN` | `*` | Allowed origins (comma-separated); `off` disables. Requests still need a valid signature; browser-based S3 clients need this |
 | `DEBUG_HEADERS` | — | When `1`, responses include `x-github2s3-stats` |
 | `BLOB_META` (KV binding) | — | Persistent cache of blob sizes |
+| `ADMIN` | on | `off` disables the admin panel API (`/__admin/*`) |
+| `ADMIN_SETUP_TOKEN` (secret) | — | Required by the admin panel's first-time setup; its holder can reset the admin credentials |
+| `ADMIN_ORIGINS` | `*` | Origins allowed to call the admin API (comma-separated) |
+| `ADMIN_CONFIG_TTL_SECS` | `10` | How long Workers reuse the admin panel's configuration before reloading it |
 
 ## Development and testing
 
@@ -357,7 +417,9 @@ src/git/            pkt-line, protocol v2 fetch/ls-refs, receive-pack push, smar
 src/service.rs      Per-repo service: transport choice (HTTPS / SSH), connection pool, raw URLs, head tracking, oid caches, write coalescing (group commit)
 src/github.rs       GitHub REST API: blob uploads (streamed base64), tree listings with sizes
 src/bench.rs        CPU micro-benchmarks behind GET /__bench
+src/admin.rs        Admin panel API: administrator, sessions, stored configuration laid over the environment
 src/s3/             SigV4, XML, routing and the S3 operations
 src/worker_entry.rs Front Worker (routing, public buckets, edge cache, raw downloads) and Durable Object (SQLite multipart staging, keepalive alarm)
 deploy/terraform/   Terraform deployment (Worker, Durable Object, KV, domains)
+web/                Admin panel: a static page (no build step), published by .github/workflows/pages.yml
 ```
